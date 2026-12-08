@@ -1,0 +1,217 @@
+#include <gtk/gtk.h>
+#include <stdlib.h>
+
+#include "volume.h"
+
+#define DEFAULT_VOLUME "fixtures/phantom.raw"
+
+typedef struct {
+    Volume *vol;
+    char *name;
+    int z;
+    int brightness, contrast;
+    cairo_surface_t *slice;
+    GtkWidget *window;
+    GtkWidget *canvas;
+    GtkWidget *status;
+} Viewer;
+
+/* Redraws the slice and the texts around it from the viewer's current state. */
+static void refresh(Viewer *viewer)
+{
+    const Volume *vol = viewer->vol;
+    guint8 lut[256];
+    g_autofree char *title = NULL;
+    g_autofree char *status = NULL;
+
+    volume_tone_lut(vol, viewer->brightness, viewer->contrast, lut);
+    cairo_surface_flush(viewer->slice);
+    volume_render_slice(vol, viewer->z, lut, (guint32 *)cairo_image_surface_get_data(viewer->slice),
+                        cairo_image_surface_get_stride(viewer->slice));
+    cairo_surface_mark_dirty(viewer->slice);
+
+    title = g_strdup_printf("%s - slice %d of %d", viewer->name, viewer->z + 1, vol->nz);
+    gtk_window_set_title(GTK_WINDOW(viewer->window), title);
+
+    status = g_strdup_printf("Slice %d of %d (↑↓) • Brightness %s%d (←→) • Contrast %s%d (Shift+←→) • R resets",
+                             viewer->z + 1, vol->nz, viewer->brightness > 0 ? "+" : "", viewer->brightness,
+                             viewer->contrast > 0 ? "+" : "", viewer->contrast);
+    gtk_label_set_text(GTK_LABEL(viewer->status), status);
+
+    gtk_widget_queue_draw(viewer->canvas);
+}
+
+static void show_slice(Viewer *viewer, int z)
+{
+    viewer->z = CLAMP(z, 0, viewer->vol->nz - 1);
+    refresh(viewer);
+}
+
+static void adjust_tone(Viewer *viewer, int brightness_step, int contrast_step)
+{
+    viewer->brightness = CLAMP(viewer->brightness + brightness_step, -TONE_MAX, TONE_MAX);
+    viewer->contrast = CLAMP(viewer->contrast + contrast_step, -TONE_MAX, TONE_MAX);
+    refresh(viewer);
+}
+
+static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
+{
+    Viewer *viewer = data;
+    const Volume *vol = viewer->vol;
+    double width = gtk_widget_get_allocated_width(widget);
+    double height = gtk_widget_get_allocated_height(widget);
+    double slice_w = vol->nx * vol->spacing[0];
+    double slice_h = vol->ny * vol->spacing[1];
+    /* The slice covers the whole area at one scale for both axes; whatever
+     * overflows the window's shape is cropped equally on both sides. */
+    double scale = MAX(width / slice_w, height / slice_h);
+
+    cairo_translate(cr, (width - slice_w * scale) / 2, (height - slice_h * scale) / 2);
+    cairo_scale(cr, scale * vol->spacing[0], scale * vol->spacing[1]);
+    cairo_set_source_surface(cr, viewer->slice, 0, 0);
+    /* Voxels stay crisp squares instead of being blurred together. */
+    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
+    cairo_rectangle(cr, 0, 0, vol->nx, vol->ny);
+    cairo_fill(cr);
+    return TRUE;
+}
+
+static gboolean on_key(GtkWidget *widget, GdkEventKey *event, gpointer data)
+{
+    Viewer *viewer = data;
+    gboolean shift = (event->state & GDK_SHIFT_MASK) != 0;
+
+    switch (event->keyval) {
+    case GDK_KEY_Right:
+        adjust_tone(viewer, shift ? 0 : 1, shift ? 1 : 0);
+        return TRUE;
+    case GDK_KEY_Left:
+        adjust_tone(viewer, shift ? 0 : -1, shift ? -1 : 0);
+        return TRUE;
+    case GDK_KEY_r:
+    case GDK_KEY_R:
+        viewer->brightness = viewer->contrast = 0;
+        refresh(viewer);
+        return TRUE;
+    case GDK_KEY_Up:
+    case GDK_KEY_Page_Up:
+        show_slice(viewer, viewer->z + 1);
+        return TRUE;
+    case GDK_KEY_Down:
+    case GDK_KEY_Page_Down:
+        show_slice(viewer, viewer->z - 1);
+        return TRUE;
+    case GDK_KEY_Home:
+        show_slice(viewer, 0);
+        return TRUE;
+    case GDK_KEY_End:
+        show_slice(viewer, viewer->vol->nz - 1);
+        return TRUE;
+    case GDK_KEY_q:
+    case GDK_KEY_Escape:
+        gtk_widget_destroy(viewer->window);
+        return TRUE;
+    default:
+        return FALSE;
+    }
+}
+
+static gboolean on_scroll(GtkWidget *widget, GdkEventScroll *event, gpointer data)
+{
+    Viewer *viewer = data;
+    int step = 0;
+
+    if (event->direction == GDK_SCROLL_UP)
+        step = 1;
+    else if (event->direction == GDK_SCROLL_DOWN)
+        step = -1;
+    else if (event->direction == GDK_SCROLL_SMOOTH && event->delta_y != 0)
+        step = event->delta_y < 0 ? 1 : -1;
+
+    if (step != 0)
+        show_slice(viewer, viewer->z + step);
+    return TRUE;
+}
+
+/* With no argument the bundled phantom is opened, whether the viewer was
+ * started from the project directory or by the path of its binary. */
+static char *default_volume_path(void)
+{
+    g_autofree char *exe = g_file_read_link("/proc/self/exe", NULL);
+
+    if (!g_file_test(DEFAULT_VOLUME, G_FILE_TEST_EXISTS) && exe != NULL) {
+        g_autofree char *dir = g_path_get_dirname(exe);
+        g_autofree char *candidate = g_build_filename(dir, "..", DEFAULT_VOLUME, NULL);
+
+        if (g_file_test(candidate, G_FILE_TEST_EXISTS))
+            return g_steal_pointer(&candidate);
+    }
+    return g_strdup(DEFAULT_VOLUME);
+}
+
+int main(int argc, char **argv)
+{
+    Viewer viewer = { 0 };
+    g_autofree char *path = NULL;
+    g_autoptr(GError) error = NULL;
+    GtkWidget *box;
+    int status_height;
+    double slice_w, slice_h, zoom;
+
+    if (!gtk_init_check(&argc, &argv)) {
+        g_printerr("volume-viewer: cannot open a display (is DISPLAY or WAYLAND_DISPLAY set?)\n");
+        return EXIT_FAILURE;
+    }
+    if (argc > 2) {
+        g_printerr("usage: %s [volume.raw | volume.json]\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+
+    path = argc == 2 ? g_strdup(argv[1]) : default_volume_path();
+    viewer.vol = volume_load(path, &error);
+    if (viewer.vol == NULL) {
+        g_printerr("volume-viewer: %s\n", error->message);
+        return EXIT_FAILURE;
+    }
+    viewer.name = g_path_get_basename(path);
+    viewer.slice = cairo_image_surface_create(CAIRO_FORMAT_RGB24, viewer.vol->nx, viewer.vol->ny);
+
+    viewer.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    g_signal_connect(viewer.window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+    g_signal_connect(viewer.window, "key-press-event", G_CALLBACK(on_key), &viewer);
+
+    box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_container_add(GTK_CONTAINER(viewer.window), box);
+
+    viewer.canvas = gtk_drawing_area_new();
+    gtk_widget_add_events(viewer.canvas, GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK);
+    g_signal_connect(viewer.canvas, "draw", G_CALLBACK(on_draw), &viewer);
+    g_signal_connect(viewer.canvas, "scroll-event", G_CALLBACK(on_scroll), &viewer);
+    gtk_box_pack_start(GTK_BOX(box), viewer.canvas, TRUE, TRUE, 0);
+
+    viewer.status = gtk_label_new(NULL);
+    /* Otherwise the full status text sets the window's minimum width. */
+    gtk_label_set_ellipsize(GTK_LABEL(viewer.status), PANGO_ELLIPSIZE_END);
+    g_object_set(viewer.status, "margin", 6, NULL);
+    gtk_box_pack_start(GTK_BOX(box), viewer.status, FALSE, FALSE, 0);
+
+    show_slice(&viewer, viewer.vol->nz / 2);
+    gtk_widget_show_all(box);
+
+    /* Open with the image area in the slice's own shape, so the whole slice
+     * is visible until the user resizes the window. */
+    gtk_widget_get_preferred_height(viewer.status, NULL, &status_height);
+    slice_w = viewer.vol->nx * viewer.vol->spacing[0];
+    slice_h = viewer.vol->ny * viewer.vol->spacing[1];
+    zoom = 640.0 / MAX(slice_w, slice_h);
+    gtk_window_set_default_size(GTK_WINDOW(viewer.window), (int)(slice_w * zoom + 0.5),
+                                (int)(slice_h * zoom + 0.5) + status_height);
+
+    gtk_widget_show_all(viewer.window);
+    gtk_main();
+
+    cairo_surface_destroy(viewer.slice);
+    volume_free(viewer.vol);
+    g_free(viewer.name);
+    return EXIT_SUCCESS;
+}
