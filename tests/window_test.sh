@@ -28,7 +28,13 @@ done
 export DISPLAY=":$(cat "$work/display")"
 unset WAYLAND_DISPLAY
 
-GTK_MODULES=$scroll_inject SCROLL_INJECT_FILE=$work/scroll "$viewer" &
+# Some desktops turn off the GTK setting that makes a click beside a slider's
+# handle go to that place. The viewer runs with it off, the harder case: its
+# slice slider has to go there all the same.
+mkdir -p "$work/config/gtk-3.0"
+printf '[Settings]\ngtk-primary-button-warps-slider = false\n' >"$work/config/gtk-3.0/settings.ini"
+
+XDG_CONFIG_HOME=$work/config GTK_MODULES=$scroll_inject SCROLL_INJECT_FILE=$work/scroll "$viewer" &
 viewer_pid=$!
 
 window=$(timeout 15 xdotool search --sync --onlyvisible --name 'phantom.raw' | head -n 1)
@@ -355,6 +361,8 @@ expect_handle "the slider on the first slice" 2
 slider_x() {
     echo $((slider_left + (slider_right - slider_left) * $1 / 100))
 }
+xdotool mousemove --window "$window" "$(slider_x 80)" "$slider_y" click 1
+expect_slice_near "a click four fifths along the slider" 32
 xdotool mousemove --window "$window" "$(slider_x 50)" "$slider_y" click 1
 expect_slice_near "a click halfway along the slider" 21
 

@@ -251,6 +251,10 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
+    /* A click beside the slider's handle goes to the slice there. Desktops
+     * can turn that off, and the click then moves one slice towards it. */
+    g_object_set(gtk_settings_get_default(), "gtk-primary-button-warps-slider", TRUE, NULL);
+
     path = argc == 2 ? g_strdup(argv[1]) : default_volume_path();
     viewer.vol = volume_load(path, &error);
     if (viewer.vol == NULL) {

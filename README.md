@@ -20,7 +20,7 @@ The window opens on the middle axial slice, where the sphere and the box are bot
 | Drag or click the slider under the image | Go straight to a slice |
 | Q, Esc | Quit |
 
-The thin slider between the image and the status line runs from the first slice on the left to the last on the right. It follows the slice however it is changed, and the status line under it gives the slice's number as it is dragged. The slider never takes the keyboard, so the keys above work the same after using it, and the wheel steps slices over it as over the image.
+The thin slider between the image and the status line runs from the first slice on the left to the last on the right. It follows the slice however it is changed, and the status line under it gives the slice's number as it is dragged. A click beside the handle goes to the slice at that place whether or not the desktop has that behaviour turned on for sliders. The slider never takes the keyboard, so the keys above work the same after using it, and the wheel steps slices over it as over the image.
 
 Holding Up, Down, Page Up or Page Down keeps stepping, about 25 slices a second after a short pause, until the key is released or the first or last slice is reached. The viewer times this itself, so it does not depend on the desktop's key repeat setting.
 
