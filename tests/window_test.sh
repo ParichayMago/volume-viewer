@@ -2,7 +2,7 @@
 # Starts the viewer with no arguments on a private Xvfb display and checks
 # that the window it opens already shows both shapes, then drives brightness,
 # contrast, resizing, slice stepping, trackpad scrolling, the slice slider and
-# held slice keys.
+# held slice, brightness and contrast keys.
 set -euo pipefail
 
 viewer=$(realpath "${1:-build/volume-viewer}")
@@ -252,6 +252,15 @@ print(*greys)
 EOF
 }
 
+# Prints the brightness setting, from -10 to 0, that the sphere on slice 21
+# shows at neutral contrast: each step down dims white by a twentieth of the
+# grey range. Settings above neutral leave white alone and read as 0.
+brightness_step() {
+    local background box sphere
+    read -r background box sphere < <(sample_shapes)
+    python3 -c "print(round(($sphere - 255) / 12.75))"
+}
+
 # Background, box and sphere must each differ by at least 32 grey levels.
 expect_distinct() {
     local what=$1 background=$2 box=$3 sphere=$4
@@ -311,7 +320,7 @@ expect_fitted "$open_w" "$open_h" 16
 # Without a window manager, keys go to the window under the pointer.
 xdotool mousemove --window "$window" 100 100
 
-# Brightness on Left/Right and contrast on Shift+Left/Right, each held well
+# Brightness on Left/Right and contrast on [ and ], each held well
 # past its limit, in all four combinations of extremes.
 read -r background box sphere < <(sample_shapes)
 [ "$background $box $sphere" = "0 130 255" ] ||
@@ -320,24 +329,28 @@ read -r background box sphere < <(sample_shapes)
 xdotool key --repeat 30 --repeat-delay 10 Right
 read -r background box sphere < <(sample_shapes)
 expect_distinct "brightest" "$background" "$box" "$sphere"
-[ "$background" -gt 100 ] && [ "$box" -gt 170 ] || { echo "FAIL: Right did not brighten the slice"; exit 1; }
+[ "$box" -gt 170 ] || { echo "FAIL: Right did not brighten the slice"; exit 1; }
+[ "$background" -eq 0 ] && [ "$sphere" -eq 255 ] ||
+    { echo "FAIL: Right moved black or white, it should lift only the greys between them"; exit 1; }
+brightest_gap=$((sphere - box))
 
-xdotool key --repeat 30 --repeat-delay 10 shift+Right
+xdotool key --repeat 30 --repeat-delay 10 bracketright
 read -r background box sphere < <(sample_shapes)
 expect_distinct "brightest, most contrast" "$background" "$box" "$sphere"
-[ "$box" -gt 200 ] || { echo "FAIL: Shift+Right did not raise the contrast"; exit 1; }
+[ "$box" -gt 200 ] || { echo "FAIL: ] did not raise the contrast"; exit 1; }
 
-xdotool key --repeat 30 --repeat-delay 10 shift+Left
+xdotool key --repeat 30 --repeat-delay 10 bracketleft
 read -r background box sphere < <(sample_shapes)
 expect_distinct "brightest, least contrast" "$background" "$box" "$sphere"
-[ $((sphere - background)) -lt 100 ] || { echo "FAIL: Shift+Left did not lower the contrast"; exit 1; }
+[ $((sphere - box)) -lt "$brightest_gap" ] || { echo "FAIL: [ did not lower the contrast"; exit 1; }
+[ "$background" -eq 0 ] || { echo "FAIL: [ lifted the black background to $background"; exit 1; }
 
 xdotool key --repeat 30 --repeat-delay 10 Left
 read -r background box sphere < <(sample_shapes)
 expect_distinct "darkest, least contrast" "$background" "$box" "$sphere"
 [ "$sphere" -lt 150 ] || { echo "FAIL: Left did not darken the slice"; exit 1; }
 
-xdotool key --repeat 30 --repeat-delay 10 shift+Right
+xdotool key --repeat 30 --repeat-delay 10 bracketright
 read -r background box sphere < <(sample_shapes)
 expect_distinct "darkest, most contrast" "$background" "$box" "$sphere"
 
@@ -510,9 +523,75 @@ expect_stopped "after the window lost the keyboard"
 xdotool keyup Up
 xdotool mousemove --window "$window" 100 100
 
+# A held Left or Right keeps stepping the brightness the same way, and a held
+# [ or ] the contrast, but at 8 steps a second: there are only 10 either side
+# of neutral, and a hold has to be easy to end on a chosen one. Slice 21 has
+# all three greys to read the setting from.
+xdotool key Home
+xdotool key --repeat 20 --repeat-delay 10 Up
+expect_title 'phantom.raw - slice 21 of 40'
+xdotool key r
+hold_key Left 2.5
+dark=$(brightness_step)
+echo "Left held for two and a half seconds: brightness 0 to $dark"
+[ "$dark" -eq -10 ] || { echo "FAIL: holding Left only reached brightness $dark"; exit 1; }
+
+hold_key Right 1
+bright=$(brightness_step)
+echo "Right held for a second: brightness -10 to $bright"
+[ "$bright" -ge -7 ] || { echo "FAIL: holding Right only reached brightness $bright"; exit 1; }
+[ "$bright" -le -1 ] || { echo "FAIL: holding Right ran as far as neutral brightness, too fast to stop on a step"; exit 1; }
+[ "$(brightness_step)" -eq "$bright" ] ||
+    { echo "FAIL: brightness went on after Right was released, from $bright to $(brightness_step)"; exit 1; }
+
+# A tap is still exactly one step.
+xdotool key Right
+[ "$(brightness_step)" -eq $((bright + 1)) ] ||
+    { echo "FAIL: a tap on Right took brightness $bright to $(brightness_step)"; exit 1; }
+
+# Each step down in contrast dims white by a fiftieth of the grey range, 5.1
+# grey levels, and the box by less. Holding [ leaves the brightness alone:
+# lower brightness would dim the box and the sphere alike.
+xdotool key r
+hold_key bracketleft 1
+read -r background box sphere < <(sample_shapes)
+echo "[ held for a second: background $background, box $box, sphere $sphere"
+[ "$sphere" -le 240 ] || { echo "FAIL: holding [ lowered the contrast by under three steps"; exit 1; }
+[ "$sphere" -ge 209 ] || { echo "FAIL: holding [ ran to the lowest contrast, too fast to stop on a step"; exit 1; }
+[ "$background" -eq 0 ] && [ "$box" -ge $((sphere * 130 / 255 + 3)) ] ||
+    { echo "FAIL: holding [ changed the brightness"; exit 1; }
+[ "$(sample_shapes)" = "$background $box $sphere" ] ||
+    { echo "FAIL: contrast went on after [ was released"; exit 1; }
+expect_title 'phantom.raw - slice 21 of 40'
+xdotool key r
+
+# Left and Right are brightness with Shift down as well; contrast has its
+# own keys.
+xdotool key shift+Left
+[ "$(brightness_step)" -eq -1 ] || { echo "FAIL: Shift+Left did not lower the brightness one step"; exit 1; }
+xdotool key r
+
+# { and } are the bracket keys with Shift down, and change the contrast as
+# those do: three steps down dim the sphere by 15 grey levels.
+xdotool key braceleft braceleft braceleft
+read -r background box sphere < <(sample_shapes)
+[ "$background $sphere" = "0 240" ] ||
+    { echo "FAIL: { three times did not lower the contrast three steps, the sphere is $sphere"; exit 1; }
+xdotool key braceright braceright braceright
+read -r background box sphere < <(sample_shapes)
+[ "$background $box $sphere" = "0 130 255" ] ||
+    { echo "FAIL: } three times did not bring the contrast back, got $background $box $sphere"; exit 1; }
+
 # Where the display does repeat held keys, its repeats must not add to the
-# viewer's own: at 200 repeats a second they would run through the volume.
+# viewer's own: at 200 repeats a second they would run through the volume,
+# and through the brightness.
 xset r rate 100 200
+hold_key Left 0.25
+fast=$(brightness_step)
+echo "Left held for a quarter second with fast key repeat: brightness 0 to $fast"
+[ "$fast" -le -1 ] && [ "$fast" -ge -3 ] ||
+    { echo "FAIL: the display's key repeats were stepped as well"; exit 1; }
+xdotool key r
 xdotool key Home
 expect_title 'phantom.raw - slice 1 of 40'
 hold_key Up 0.25

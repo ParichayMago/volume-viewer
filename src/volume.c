@@ -1,5 +1,6 @@
 #include "volume.h"
 
+#include <math.h>
 #include <string.h>
 
 #define VOLUME_ERROR g_quark_from_static_string("volume-error")
@@ -154,8 +155,9 @@ void volume_free(Volume *vol)
 
 /* How far the extreme settings go. They are kept moderate so that the curve's
  * slope stays well above zero everywhere. */
-#define BRIGHTNESS_RANGE 0.5 /* black lifts to 50% grey, or white dims to it */
-#define CONTRAST_SQUEEZE 0.4 /* lowest contrast keeps 60% of the grey range */
+#define BRIGHTNESS_LIFT 3.0 /* brightest is 3x as steep at black, lifting mid-grey to 75% */
+#define BRIGHTNESS_DIM 0.5  /* darkest dims white to 50% grey */
+#define CONTRAST_SQUEEZE 0.4 /* lowest contrast is 60% as steep at white, dimming it to 80% */
 #define CONTRAST_STEEPEN 1.5 /* highest contrast is 2.5x as steep in the midtones */
 
 /* Bends 0..1 downwards, keeping the ends fixed; slope 1/s at 0 and s at 1. */
@@ -170,17 +172,21 @@ static double tone(double t, int brightness, int contrast)
     double b = CLAMP(brightness, -TONE_MAX, TONE_MAX) / (double)TONE_MAX;
     double c = CLAMP(contrast, -TONE_MAX, TONE_MAX) / (double)TONE_MAX;
 
-    /* Brighter lifts everything towards white, darker scales everything
-     * towards black; neither pushes any value past the end of the range. */
+    /* Brighter lifts the greys between black and white, the midtones most,
+     * and leaves black black; each step lifts a grey about as far as the one
+     * before. Darker scales everything towards black. Neither pushes any
+     * value past the end of the range. */
     if (b >= 0)
-        t += b * BRIGHTNESS_RANGE * (1.0 - t);
+        t = bend(t, pow(BRIGHTNESS_LIFT, -b));
     else
-        t *= 1.0 + b * BRIGHTNESS_RANGE;
+        t *= 1.0 + b * BRIGHTNESS_DIM;
 
-    /* Less contrast squeezes the greys towards the middle; more contrast is
-     * an S-curve that spreads the midtones without flattening the ends. */
+    /* Less contrast leaves black black and pulls the greys down towards it,
+     * the brighter the further, so that they crowd together and none rises;
+     * the slope falls evenly from 1 at black. More contrast is an S-curve
+     * that spreads the midtones without flattening the ends. */
     if (c <= 0)
-        return 0.5 + (t - 0.5) * (1.0 + c * CONTRAST_SQUEEZE);
+        return t * (1.0 + c * CONTRAST_SQUEEZE * 0.5 * t);
     if (t <= 0.5)
         return 0.5 * bend(2.0 * t, 1.0 + c * CONTRAST_STEEPEN);
     return 1.0 - 0.5 * bend(2.0 * (1.0 - t), 1.0 + c * CONTRAST_STEEPEN);

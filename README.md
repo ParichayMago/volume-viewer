@@ -14,7 +14,7 @@ The window opens on the middle axial slice, where the sphere and the box are bot
 | --- | --- |
 | Up / Down, Page Up / Page Down, scroll wheel | Next / previous slice |
 | Right / Left | Brighter / darker |
-| Shift+Right / Shift+Left | More / less contrast |
+| ] / [, or } / { | More / less contrast |
 | R | Reset brightness and contrast |
 | Home / End | First / last slice |
 | Drag or click the slider under the image | Go straight to a slice |
@@ -22,15 +22,15 @@ The window opens on the middle axial slice, where the sphere and the box are bot
 
 The thin slider between the image and the status line runs from the first slice on the left to the last on the right. It follows the slice however it is changed, and the status line under it gives the slice's number as it is dragged. A click beside the handle goes to the slice at that place whether or not the desktop has that behaviour turned on for sliders. The slider never takes the keyboard, so the keys above work the same after using it, and the wheel steps slices over it as over the image.
 
-Holding Up, Down, Page Up or Page Down keeps stepping, about 25 slices a second after a short pause, until the key is released or the first or last slice is reached. The viewer times this itself, so it does not depend on the desktop's key repeat setting.
+Holding Up, Down, Page Up or Page Down keeps stepping, about 25 slices a second after a short pause, until the key is released or the first or last slice is reached. Holding Left or Right keeps stepping the brightness the same way, and holding [ or ] the contrast, until the key is released or the setting is at its limit. These go slower, 8 steps a second, so that a hold can be ended on a chosen step: neutral to either limit takes about a second and a half. The viewer times this itself, so it does not depend on the desktop's key repeat setting.
 
 One notch of the scroll wheel is one slice, however the wheel reports it. Trackpads and high-resolution wheels send a notch in many small parts, which the viewer adds up, so a two-finger swipe moves one slice for each notch's worth of distance rather than one for each part.
 
-Brightness and contrast each have 10 steps either side of neutral, shown in the line under the image. Neither ever clips: the brightest setting lifts black to mid-grey and the darkest dims white to mid-grey, lowest contrast keeps 60% of the grey range, and highest contrast is an S-curve. Voxel values that differ therefore never merge into one grey, so the sphere, the box and the background stay distinct at every setting.
+Brightness and contrast each have 10 steps either side of neutral, shown in the line under the image. Neither ever clips, and black stays black at every setting. Brighter leaves black black and white white and lifts the greys between them, the midtones most: the brightest setting takes mid-grey to 75%, in steps of about the same size. Darker scales everything towards black, and the darkest setting dims white to mid-grey. Less contrast pulls the greys down towards black, the brighter ones further, so that they crowd together against the dark background and none of them rises; the lowest setting dims white to 80%. Highest contrast is an S-curve. Every one of these curves keeps rising from black to white, so the sphere, the box and the background stay distinct at every setting.
 
 To open another volume, pass its `.raw` file (with a `.json` of the same name beside it) or the `.json` itself: `build/volume-viewer path/to/volume.raw`. Only `uint8` volumes are supported.
 
-`make test` runs the loader and scroll tests and a headless check that starts the viewer under Xvfb, screenshots the window, and drives brightness, contrast, resizing, slice stepping, the slice slider and held slice keys with xdotool. Xvfb has no trackpad, so the check loads a small GTK module (`tests/scroll_inject.c`) into the viewer to hand it a trackpad's scroll events.
+`make test` runs the loader and scroll tests and a headless check that starts the viewer under Xvfb, screenshots the window, and drives brightness, contrast, resizing, slice stepping, the slice slider and held slice, brightness and contrast keys with xdotool. Xvfb has no trackpad, so the check loads a small GTK module (`tests/scroll_inject.c`) into the viewer to hand it a trackpad's scroll events.
 
 ## Environment
 

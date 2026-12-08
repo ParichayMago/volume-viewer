@@ -6,11 +6,14 @@
 
 #define DEFAULT_VOLUME "fixtures/phantom.raw"
 
-/* A held slice key steps once when it goes down, then, after HOLD_DELAY_MS,
- * every HOLD_INTERVAL_MS until it comes up. The viewer times this itself
- * because not every desktop repeats held keys. */
+/* A held slice, brightness or contrast key steps once when it goes down,
+ * then, after HOLD_DELAY_MS, at even intervals until it comes up. The viewer
+ * times this itself because not every desktop repeats held keys. */
 #define HOLD_DELAY_MS 400
-#define HOLD_INTERVAL_MS 40
+#define SLICE_HOLD_INTERVAL_MS 40
+/* Brightness and contrast have TONE_MAX steps either side of neutral, so they
+ * go slowly enough to let go on a chosen one. */
+#define TONE_HOLD_INTERVAL_MS 125
 
 /* The line around the slice: enough to tell a black slice edge from the
  * black margins, and dimmer than anything in the slice worth looking at. */
@@ -20,12 +23,16 @@
  * that the whole outline shows from the start. */
 #define OPENING_MARGIN 8
 
+/* What a key steps. */
+typedef enum { STEP_SLICE, STEP_BRIGHTNESS, STEP_CONTRAST } StepTarget;
+
 typedef struct {
     Volume *vol;
     char *name;
     int z;
     int brightness, contrast;
     guint held_key; /* hardware keycode; meaningful while held_step is not 0 */
+    StepTarget held_target;
     int held_step;
     guint hold_timer;
     double scroll_pending;
@@ -53,7 +60,7 @@ static void refresh(Viewer *viewer)
     title = g_strdup_printf("%s - slice %d of %d", viewer->name, viewer->z + 1, vol->nz);
     gtk_window_set_title(GTK_WINDOW(viewer->window), title);
 
-    status = g_strdup_printf("Slice %d of %d (↑↓) • Brightness %s%d (←→) • Contrast %s%d (Shift+←→) • R resets",
+    status = g_strdup_printf("Slice %d of %d (↑↓) • Brightness %s%d (←→) • Contrast %s%d ([ ]) • R resets",
                              viewer->z + 1, vol->nz, viewer->brightness > 0 ? "+" : "", viewer->brightness,
                              viewer->contrast > 0 ? "+" : "", viewer->contrast);
     gtk_label_set_text(GTK_LABEL(viewer->status), status);
@@ -78,19 +85,45 @@ static void on_slider_changed(GtkRange *slider, gpointer data)
         show_slice(viewer, z);
 }
 
+/* Moves the slice, the brightness or the contrast by `by`, as far as its
+ * range goes. Returns whether that was all the way. */
+static gboolean take_step(Viewer *viewer, StepTarget target, int by)
+{
+    int *value = NULL, min = -TONE_MAX, max = TONE_MAX, wanted;
+
+    switch (target) {
+    case STEP_SLICE:
+        value = &viewer->z;
+        min = 0;
+        max = viewer->vol->nz - 1;
+        break;
+    case STEP_BRIGHTNESS:
+        value = &viewer->brightness;
+        break;
+    case STEP_CONTRAST:
+        value = &viewer->contrast;
+        break;
+    }
+    wanted = *value + by;
+    *value = CLAMP(wanted, min, max);
+    refresh(viewer);
+    return *value == wanted;
+}
+
 static gboolean on_hold_timer(gpointer data)
 {
     Viewer *viewer = data;
-    int z = viewer->z + viewer->held_step;
+    guint interval = viewer->held_target == STEP_SLICE ? SLICE_HOLD_INTERVAL_MS : TONE_HOLD_INTERVAL_MS;
 
-    show_slice(viewer, z);
-    /* Only the first wait is the long one. At either end of the volume there
+    /* Only the first wait is the long one. At either end of the range there
      * is nothing left to step to. */
-    viewer->hold_timer = viewer->z == z ? g_timeout_add(HOLD_INTERVAL_MS, on_hold_timer, viewer) : 0;
+    viewer->hold_timer = take_step(viewer, viewer->held_target, viewer->held_step)
+                             ? g_timeout_add(interval, on_hold_timer, viewer)
+                             : 0;
     return G_SOURCE_REMOVE;
 }
 
-static void release_slice_key(Viewer *viewer)
+static void release_held_key(Viewer *viewer)
 {
     viewer->held_step = 0;
     if (viewer->hold_timer != 0) {
@@ -99,25 +132,19 @@ static void release_slice_key(Viewer *viewer)
     }
 }
 
-static void press_slice_key(Viewer *viewer, const GdkEventKey *event, int step)
+static void press_step_key(Viewer *viewer, const GdkEventKey *event, StepTarget target, int by)
 {
     /* Where the desktop does repeat a held key, its repeats arrive as more
      * presses of the key and would add to the viewer's own steps. */
     if (viewer->held_step != 0 && viewer->held_key == event->hardware_keycode)
         return;
 
-    release_slice_key(viewer);
+    release_held_key(viewer);
     viewer->held_key = event->hardware_keycode;
-    viewer->held_step = step;
-    show_slice(viewer, viewer->z + step);
+    viewer->held_target = target;
+    viewer->held_step = by;
+    take_step(viewer, target, by);
     viewer->hold_timer = g_timeout_add(HOLD_DELAY_MS, on_hold_timer, viewer);
-}
-
-static void adjust_tone(Viewer *viewer, int brightness_step, int contrast_step)
-{
-    viewer->brightness = CLAMP(viewer->brightness + brightness_step, -TONE_MAX, TONE_MAX);
-    viewer->contrast = CLAMP(viewer->contrast + contrast_step, -TONE_MAX, TONE_MAX);
-    refresh(viewer);
 }
 
 static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
@@ -157,14 +184,22 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
 static gboolean on_key(GtkWidget *widget, GdkEventKey *event, gpointer data)
 {
     Viewer *viewer = data;
-    gboolean shift = (event->state & GDK_SHIFT_MASK) != 0;
 
     switch (event->keyval) {
     case GDK_KEY_Right:
-        adjust_tone(viewer, shift ? 0 : 1, shift ? 1 : 0);
+        press_step_key(viewer, event, STEP_BRIGHTNESS, 1);
         return TRUE;
     case GDK_KEY_Left:
-        adjust_tone(viewer, shift ? 0 : -1, shift ? -1 : 0);
+        press_step_key(viewer, event, STEP_BRIGHTNESS, -1);
+        return TRUE;
+    /* The braces are the bracket keys with Shift down on many layouts. */
+    case GDK_KEY_bracketright:
+    case GDK_KEY_braceright:
+        press_step_key(viewer, event, STEP_CONTRAST, 1);
+        return TRUE;
+    case GDK_KEY_bracketleft:
+    case GDK_KEY_braceleft:
+        press_step_key(viewer, event, STEP_CONTRAST, -1);
         return TRUE;
     case GDK_KEY_r:
     case GDK_KEY_R:
@@ -173,11 +208,11 @@ static gboolean on_key(GtkWidget *widget, GdkEventKey *event, gpointer data)
         return TRUE;
     case GDK_KEY_Up:
     case GDK_KEY_Page_Up:
-        press_slice_key(viewer, event, 1);
+        press_step_key(viewer, event, STEP_SLICE, 1);
         return TRUE;
     case GDK_KEY_Down:
     case GDK_KEY_Page_Down:
-        press_slice_key(viewer, event, -1);
+        press_step_key(viewer, event, STEP_SLICE, -1);
         return TRUE;
     case GDK_KEY_Home:
         show_slice(viewer, 0);
@@ -199,7 +234,7 @@ static gboolean on_key_release(GtkWidget *widget, GdkEventKey *event, gpointer d
     Viewer *viewer = data;
 
     if (viewer->held_step != 0 && viewer->held_key == event->hardware_keycode)
-        release_slice_key(viewer);
+        release_held_key(viewer);
     return FALSE;
 }
 
@@ -207,13 +242,13 @@ static gboolean on_key_release(GtkWidget *widget, GdkEventKey *event, gpointer d
  * another window, so the hold ends here instead. */
 static gboolean on_focus_out(GtkWidget *widget, GdkEventFocus *event, gpointer data)
 {
-    release_slice_key(data);
+    release_held_key(data);
     return FALSE;
 }
 
 static void on_destroy(GtkWidget *widget, gpointer data)
 {
-    release_slice_key(data);
+    release_held_key(data);
     gtk_main_quit();
 }
 

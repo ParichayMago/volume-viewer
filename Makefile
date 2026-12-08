@@ -15,11 +15,11 @@ all: $(VIEWER)
 
 $(VIEWER): src/main.c src/volume.c src/volume.h src/scroll.c src/scroll.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(GTK_CFLAGS) -o $@ src/main.c src/volume.c src/scroll.c $(GTK_LIBS)
+	$(CC) $(CFLAGS) $(GTK_CFLAGS) -o $@ src/main.c src/volume.c src/scroll.c $(GTK_LIBS) -lm
 
 build/test_volume: tests/test_volume.c src/volume.c src/volume.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(GLIB_CFLAGS) -o $@ tests/test_volume.c src/volume.c $(GLIB_LIBS)
+	$(CC) $(CFLAGS) $(GLIB_CFLAGS) -o $@ tests/test_volume.c src/volume.c $(GLIB_LIBS) -lm
 
 build/test_scroll: tests/test_scroll.c src/scroll.c src/scroll.h
 	@mkdir -p build

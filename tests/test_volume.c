@@ -61,7 +61,8 @@ static void test_opening_slice_shows_both_shapes(void)
 }
 
 /* Background, box and sphere must stay clearly different greys at every
- * brightness and contrast setting, the extremes included. */
+ * brightness and contrast setting, the extremes included, and the background
+ * must stay black. */
 static void test_shapes_stay_distinct_at_every_tone_setting(void)
 {
     Volume *vol = volume_load("fixtures/phantom.raw", NULL);
@@ -75,6 +76,7 @@ static void test_shapes_stay_distinct_at_every_tone_setting(void)
             volume_tone_lut(vol, brightness, contrast, lut);
             for (int v = 1; v < 256; v++)
                 g_assert_cmpint(lut[v], >=, lut[v - 1]);
+            g_assert_cmpint(lut[BACKGROUND], ==, 0);
             smallest_gap = MIN(smallest_gap, lut[BOX] - lut[BACKGROUND]);
             smallest_gap = MIN(smallest_gap, lut[SPHERE] - lut[BOX]);
         }
@@ -100,12 +102,18 @@ static void test_brightness_and_contrast_change_the_greys(void)
     g_assert_cmpint(neutral[BOX], ==, 130);
     g_assert_cmpint(neutral[SPHERE], ==, 255);
 
-    g_assert_cmpint(bright[BACKGROUND], >, neutral[BACKGROUND] + 100);
+    /* Brighter lifts the greys and leaves black and white where they are. */
+    g_assert_cmpint(bright[BACKGROUND], ==, 0);
+    g_assert_cmpint(bright[SPHERE], ==, 255);
     g_assert_cmpint(bright[BOX], >, neutral[BOX] + 40);
+    g_assert_cmpint(bright[60], >, neutral[60] + 40);
     g_assert_cmpint(dark[SPHERE], <, neutral[SPHERE] - 100);
     g_assert_cmpint(dark[BOX], <, neutral[BOX] - 40);
 
-    g_assert_cmpint(flat[SPHERE] - flat[BACKGROUND], <, 180);
+    /* Less contrast brings the greys closer together and raises none. */
+    g_assert_cmpint(flat[SPHERE] - flat[BOX], <, neutral[SPHERE] - neutral[BOX] - 30);
+    for (int v = 0; v < 256; v++)
+        g_assert_cmpint(flat[v], <=, neutral[v]);
     /* More contrast pulls values further from mid-grey. */
     g_assert_cmpint(steep[60], <, neutral[60] - 15);
     g_assert_cmpint(steep[160], >, neutral[160] + 15);
