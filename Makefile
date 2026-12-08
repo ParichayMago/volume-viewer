@@ -13,20 +13,29 @@ VIEWER := build/volume-viewer
 
 all: $(VIEWER)
 
-$(VIEWER): src/main.c src/volume.c src/volume.h
+$(VIEWER): src/main.c src/volume.c src/volume.h src/scroll.c src/scroll.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(GTK_CFLAGS) -o $@ src/main.c src/volume.c $(GTK_LIBS)
+	$(CC) $(CFLAGS) $(GTK_CFLAGS) -o $@ src/main.c src/volume.c src/scroll.c $(GTK_LIBS)
 
 build/test_volume: tests/test_volume.c src/volume.c src/volume.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(GLIB_CFLAGS) -o $@ tests/test_volume.c src/volume.c $(GLIB_LIBS)
 
+build/test_scroll: tests/test_scroll.c src/scroll.c src/scroll.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(GLIB_CFLAGS) -o $@ tests/test_scroll.c src/scroll.c $(GLIB_LIBS)
+
+build/scroll_inject.so: tests/scroll_inject.c
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(GTK_CFLAGS) -shared -fPIC -o $@ tests/scroll_inject.c $(GTK_LIBS)
+
 run: $(VIEWER)
 	$(VIEWER)
 
-test: $(VIEWER) build/test_volume
+test: $(VIEWER) build/test_volume build/test_scroll build/scroll_inject.so
 	build/test_volume
-	tests/window_test.sh $(VIEWER)
+	build/test_scroll
+	tests/window_test.sh $(VIEWER) build/scroll_inject.so
 
 clean:
 	rm -rf build

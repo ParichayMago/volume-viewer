@@ -17,13 +17,20 @@ The window opens on the middle axial slice, where the sphere and the box are bot
 | Shift+Right / Shift+Left | More / less contrast |
 | R | Reset brightness and contrast |
 | Home / End | First / last slice |
+| Drag or click the slider under the image | Go straight to a slice |
 | Q, Esc | Quit |
+
+The thin slider between the image and the status line runs from the first slice on the left to the last on the right. It follows the slice however it is changed, and the status line under it gives the slice's number as it is dragged. The slider never takes the keyboard, so the keys above work the same after using it, and the wheel steps slices over it as over the image.
+
+Holding Up, Down, Page Up or Page Down keeps stepping, about 25 slices a second after a short pause, until the key is released or the first or last slice is reached. The viewer times this itself, so it does not depend on the desktop's key repeat setting.
+
+One notch of the scroll wheel is one slice, however the wheel reports it. Trackpads and high-resolution wheels send a notch in many small parts, which the viewer adds up, so a two-finger swipe moves one slice for each notch's worth of distance rather than one for each part.
 
 Brightness and contrast each have 10 steps either side of neutral, shown in the line under the image. Neither ever clips: the brightest setting lifts black to mid-grey and the darkest dims white to mid-grey, lowest contrast keeps 60% of the grey range, and highest contrast is an S-curve. Voxel values that differ therefore never merge into one grey, so the sphere, the box and the background stay distinct at every setting.
 
 To open another volume, pass its `.raw` file (with a `.json` of the same name beside it) or the `.json` itself: `build/volume-viewer path/to/volume.raw`. Only `uint8` volumes are supported.
 
-`make test` runs the loader tests and a headless check that starts the viewer under Xvfb, screenshots the window, and drives brightness, contrast, resizing and slice stepping with xdotool.
+`make test` runs the loader and scroll tests and a headless check that starts the viewer under Xvfb, screenshots the window, and drives brightness, contrast, resizing, slice stepping, the slice slider and held slice keys with xdotool. Xvfb has no trackpad, so the check loads a small GTK module (`tests/scroll_inject.c`) into the viewer to hand it a trackpad's scroll events.
 
 ## Environment
 

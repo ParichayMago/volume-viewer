@@ -1,18 +1,30 @@
 #include <gtk/gtk.h>
 #include <stdlib.h>
 
+#include "scroll.h"
 #include "volume.h"
 
 #define DEFAULT_VOLUME "fixtures/phantom.raw"
+
+/* A held slice key steps once when it goes down, then, after HOLD_DELAY_MS,
+ * every HOLD_INTERVAL_MS until it comes up. The viewer times this itself
+ * because not every desktop repeats held keys. */
+#define HOLD_DELAY_MS 400
+#define HOLD_INTERVAL_MS 40
 
 typedef struct {
     Volume *vol;
     char *name;
     int z;
     int brightness, contrast;
+    guint held_key; /* hardware keycode; meaningful while held_step is not 0 */
+    int held_step;
+    guint hold_timer;
+    double scroll_pending;
     cairo_surface_t *slice;
     GtkWidget *window;
     GtkWidget *canvas;
+    GtkWidget *slider;
     GtkWidget *status;
 } Viewer;
 
@@ -37,6 +49,7 @@ static void refresh(Viewer *viewer)
                              viewer->z + 1, vol->nz, viewer->brightness > 0 ? "+" : "", viewer->brightness,
                              viewer->contrast > 0 ? "+" : "", viewer->contrast);
     gtk_label_set_text(GTK_LABEL(viewer->status), status);
+    gtk_range_set_value(GTK_RANGE(viewer->slider), viewer->z + 1);
 
     gtk_widget_queue_draw(viewer->canvas);
 }
@@ -45,6 +58,51 @@ static void show_slice(Viewer *viewer, int z)
 {
     viewer->z = CLAMP(z, 0, viewer->vol->nz - 1);
     refresh(viewer);
+}
+
+/* Dragging the slider, or clicking along it, goes straight to that slice. */
+static void on_slider_changed(GtkRange *slider, gpointer data)
+{
+    Viewer *viewer = data;
+    int z = (int)(gtk_range_get_value(slider) + 0.5) - 1;
+
+    if (z != viewer->z)
+        show_slice(viewer, z);
+}
+
+static gboolean on_hold_timer(gpointer data)
+{
+    Viewer *viewer = data;
+    int z = viewer->z + viewer->held_step;
+
+    show_slice(viewer, z);
+    /* Only the first wait is the long one. At either end of the volume there
+     * is nothing left to step to. */
+    viewer->hold_timer = viewer->z == z ? g_timeout_add(HOLD_INTERVAL_MS, on_hold_timer, viewer) : 0;
+    return G_SOURCE_REMOVE;
+}
+
+static void release_slice_key(Viewer *viewer)
+{
+    viewer->held_step = 0;
+    if (viewer->hold_timer != 0) {
+        g_source_remove(viewer->hold_timer);
+        viewer->hold_timer = 0;
+    }
+}
+
+static void press_slice_key(Viewer *viewer, const GdkEventKey *event, int step)
+{
+    /* Where the desktop does repeat a held key, its repeats arrive as more
+     * presses of the key and would add to the viewer's own steps. */
+    if (viewer->held_step != 0 && viewer->held_key == event->hardware_keycode)
+        return;
+
+    release_slice_key(viewer);
+    viewer->held_key = event->hardware_keycode;
+    viewer->held_step = step;
+    show_slice(viewer, viewer->z + step);
+    viewer->hold_timer = g_timeout_add(HOLD_DELAY_MS, on_hold_timer, viewer);
 }
 
 static void adjust_tone(Viewer *viewer, int brightness_step, int contrast_step)
@@ -95,11 +153,11 @@ static gboolean on_key(GtkWidget *widget, GdkEventKey *event, gpointer data)
         return TRUE;
     case GDK_KEY_Up:
     case GDK_KEY_Page_Up:
-        show_slice(viewer, viewer->z + 1);
+        press_slice_key(viewer, event, 1);
         return TRUE;
     case GDK_KEY_Down:
     case GDK_KEY_Page_Down:
-        show_slice(viewer, viewer->z - 1);
+        press_slice_key(viewer, event, -1);
         return TRUE;
     case GDK_KEY_Home:
         show_slice(viewer, 0);
@@ -116,6 +174,29 @@ static gboolean on_key(GtkWidget *widget, GdkEventKey *event, gpointer data)
     }
 }
 
+static gboolean on_key_release(GtkWidget *widget, GdkEventKey *event, gpointer data)
+{
+    Viewer *viewer = data;
+
+    if (viewer->held_step != 0 && viewer->held_key == event->hardware_keycode)
+        release_slice_key(viewer);
+    return FALSE;
+}
+
+/* The release of a key held while the window loses the keyboard goes to
+ * another window, so the hold ends here instead. */
+static gboolean on_focus_out(GtkWidget *widget, GdkEventFocus *event, gpointer data)
+{
+    release_slice_key(data);
+    return FALSE;
+}
+
+static void on_destroy(GtkWidget *widget, gpointer data)
+{
+    release_slice_key(data);
+    gtk_main_quit();
+}
+
 static gboolean on_scroll(GtkWidget *widget, GdkEventScroll *event, gpointer data)
 {
     Viewer *viewer = data;
@@ -125,8 +206,10 @@ static gboolean on_scroll(GtkWidget *widget, GdkEventScroll *event, gpointer dat
         step = 1;
     else if (event->direction == GDK_SCROLL_DOWN)
         step = -1;
-    else if (event->direction == GDK_SCROLL_SMOOTH && event->delta_y != 0)
-        step = event->delta_y < 0 ? 1 : -1;
+    else if (gdk_event_is_scroll_stop_event((GdkEvent *)event))
+        viewer->scroll_pending = 0; /* each trackpad swipe starts afresh */
+    else if (event->direction == GDK_SCROLL_SMOOTH)
+        step = -scroll_notches(&viewer->scroll_pending, event->delta_y);
 
     if (step != 0)
         show_slice(viewer, viewer->z + step);
@@ -155,7 +238,8 @@ int main(int argc, char **argv)
     g_autofree char *path = NULL;
     g_autoptr(GError) error = NULL;
     GtkWidget *box;
-    int status_height;
+    GtkCssProvider *css;
+    int slider_height, status_height;
     double slice_w, slice_h, zoom;
 
     if (!gtk_init_check(&argc, &argv)) {
@@ -177,8 +261,10 @@ int main(int argc, char **argv)
     viewer.slice = cairo_image_surface_create(CAIRO_FORMAT_RGB24, viewer.vol->nx, viewer.vol->ny);
 
     viewer.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    g_signal_connect(viewer.window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+    g_signal_connect(viewer.window, "destroy", G_CALLBACK(on_destroy), &viewer);
     g_signal_connect(viewer.window, "key-press-event", G_CALLBACK(on_key), &viewer);
+    g_signal_connect(viewer.window, "key-release-event", G_CALLBACK(on_key_release), &viewer);
+    g_signal_connect(viewer.window, "focus-out-event", G_CALLBACK(on_focus_out), &viewer);
 
     box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(GTK_CONTAINER(viewer.window), box);
@@ -188,6 +274,25 @@ int main(int argc, char **argv)
     g_signal_connect(viewer.canvas, "draw", G_CALLBACK(on_draw), &viewer);
     g_signal_connect(viewer.canvas, "scroll-event", G_CALLBACK(on_scroll), &viewer);
     gtk_box_pack_start(GTK_BOX(box), viewer.canvas, TRUE, TRUE, 0);
+
+    viewer.slider = gtk_scale_new(GTK_ORIENTATION_HORIZONTAL,
+                                  gtk_adjustment_new(1, 1, viewer.vol->nz, 1, 1, 0));
+    gtk_scale_set_draw_value(GTK_SCALE(viewer.slider), FALSE);
+    gtk_range_set_round_digits(GTK_RANGE(viewer.slider), 0);
+    /* The slider is for the pointer. Were it to take the keyboard focus, it
+     * would show a focus ring and act on keys the viewer leaves unused. */
+    gtk_widget_set_can_focus(viewer.slider, FALSE);
+    /* Themes pad a slider to about three times the height of its handle. */
+    css = gtk_css_provider_new();
+    gtk_css_provider_load_from_data(css, "scale { padding-top: 6px; padding-bottom: 6px; }", -1, NULL);
+    gtk_style_context_add_provider(gtk_widget_get_style_context(viewer.slider), GTK_STYLE_PROVIDER(css),
+                                   GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(css);
+    g_signal_connect(viewer.slider, "value-changed", G_CALLBACK(on_slider_changed), &viewer);
+    /* Scrolling over the slider counts notches the same way as over the
+     * image, where the slider itself would move by fractions of a slice. */
+    g_signal_connect(viewer.slider, "scroll-event", G_CALLBACK(on_scroll), &viewer);
+    gtk_box_pack_start(GTK_BOX(box), viewer.slider, FALSE, FALSE, 0);
 
     viewer.status = gtk_label_new(NULL);
     /* Otherwise the full status text sets the window's minimum width. */
@@ -200,12 +305,13 @@ int main(int argc, char **argv)
 
     /* Open with the image area in the slice's own shape, so the whole slice
      * is visible until the user resizes the window. */
+    gtk_widget_get_preferred_height(viewer.slider, NULL, &slider_height);
     gtk_widget_get_preferred_height(viewer.status, NULL, &status_height);
     slice_w = viewer.vol->nx * viewer.vol->spacing[0];
     slice_h = viewer.vol->ny * viewer.vol->spacing[1];
     zoom = 640.0 / MAX(slice_w, slice_h);
     gtk_window_set_default_size(GTK_WINDOW(viewer.window), (int)(slice_w * zoom + 0.5),
-                                (int)(slice_h * zoom + 0.5) + status_height);
+                                (int)(slice_h * zoom + 0.5) + slider_height + status_height);
 
     gtk_widget_show_all(viewer.window);
     gtk_main();
