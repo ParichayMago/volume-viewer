@@ -1,4 +1,5 @@
 #include <gtk/gtk.h>
+#include <math.h>
 #include <stdlib.h>
 
 #include "scroll.h"
@@ -15,87 +16,174 @@
  * go slowly enough to let go on a chosen one. */
 #define TONE_HOLD_INTERVAL_MS 125
 
-/* The line around the slice: enough to tell a black slice edge from the
+/* The line around a slice: enough to tell a black slice edge from the
  * black margins, and dimmer than anything in the slice worth looking at. */
 #define OUTLINE_GREY (80 / 255.0)
 
-/* The black the window opens with on every side of the slice, in pixels, so
+/* Each slice has a mark in the margin at either end of the row where the
+ * other view's slice cuts through it. No voxel has a colour, so the mark
+ * cannot be taken for one. */
+#define MARK_COLOUR 1.0, 0.75, 0.0
+#define MARK_LENGTH 6
+
+/* A click in one view leaves a crosshair in the other on the voxel clicked.
+ * Its four arms are this long and begin this far from the voxel, which they
+ * leave uncovered. They are in the marks' colour, with a black edge one pixel
+ * wide that keeps them in sight on white. */
+#define CROSS_ARM 6
+#define CROSS_GAP 2
+
+/* Each view has a border this wide around its image, slider and caption.
+ * Around the view whose slices the keys step it is in the theme's highlight
+ * colour, or in ACTIVE_COLOUR where the theme names none; around the other it
+ * is left as window background. Slices that fill their image areas would
+ * otherwise run into each other. */
+#define PANE_BORDER 3
+#define ACTIVE_COLOUR { 0.21, 0.52, 0.89, 1.0 }
+
+/* The window opens with each slice at the size it takes within OPENING_SLICE
+ * pixels each way, or within the room the screen has for the two side by
+ * side, and with OPENING_MARGIN pixels of black on every side of each, so
  * that the whole outline shows from the start. */
+#define OPENING_SLICE 640
 #define OPENING_MARGIN 8
+/* What the desktop's title bar and window borders are taken to need of the
+ * screen. */
+#define FRAME_WIDTH 16
+#define FRAME_HEIGHT 48
 
 /* What a key steps. */
 typedef enum { STEP_SLICE, STEP_BRIGHTNESS, STEP_CONTRAST } StepTarget;
 
+typedef struct Viewer Viewer;
+
+/* One of the two views: the slice it shows and the widgets it has. */
 typedef struct {
+    Viewer *viewer;
+    View view;
+    int index;        /* the slice shown, from 0 */
+    gboolean picking; /* the button went down on the slice and is still down */
+    /* The crosshair on the voxel last clicked in the other view: the slice of
+     * this view that voxel is in, and its column and row there. cross_slice
+     * is -1 while this view has none. */
+    int cross_slice, cross_column, cross_row;
+    double scroll_pending;
+    cairo_surface_t *slice;
+    GtkWidget *canvas;
+    GtkWidget *slider;
+    GtkWidget *caption;
+    GtkWidget *frame; /* holds the others, with the border around them */
+} Pane;
+
+struct Viewer {
     Volume *vol;
     char *name;
-    int z;
+    Pane panes[VIEW_COUNT];
+    Pane *active; /* the pane the pointer was over last; the keys step its slices */
     int brightness, contrast;
     guint held_key; /* hardware keycode; meaningful while held_step is not 0 */
     StepTarget held_target;
+    Pane *held_pane; /* the pane a held slice key steps */
     int held_step;
     guint hold_timer;
-    double scroll_pending;
-    cairo_surface_t *slice;
     GtkWidget *window;
-    GtkWidget *canvas;
-    GtkWidget *slider;
     GtkWidget *status;
-} Viewer;
+};
 
-/* Redraws the slice and the texts around it from the viewer's current state. */
+static const char *const view_names[VIEW_COUNT] = { "Axial", "Coronal" };
+/* The views' names in the window's title. The window test finds the image
+ * areas by them as well. */
+static const char *const view_ids[VIEW_COUNT] = { "axial", "coronal" };
+/* The views from left to right in the window. */
+static const View view_order[VIEW_COUNT] = { VIEW_CORONAL, VIEW_AXIAL };
+
+static Pane *other_pane(const Pane *pane)
+{
+    return &pane->viewer->panes[pane->view == VIEW_AXIAL ? VIEW_CORONAL : VIEW_AXIAL];
+}
+
+/* Names each view and its slice under it. The view whose slices the keys
+ * step stands out, and the keys' hint goes with it. */
+static void update_captions(Viewer *viewer)
+{
+    for (int view = 0; view < VIEW_COUNT; view++) {
+        const Pane *pane = &viewer->panes[view];
+        g_autofree char *caption =
+            g_markup_printf_escaped(pane == viewer->active ? "<b>%s %d of %d</b> (↑↓)" : "%s %d of %d",
+                                    view_names[view], pane->index + 1,
+                                    volume_view_slices(viewer->vol, pane->view));
+
+        gtk_label_set_markup(GTK_LABEL(pane->caption), caption);
+    }
+}
+
+/* Redraws both slices and the texts around them from the viewer's current
+ * state. */
 static void refresh(Viewer *viewer)
 {
     const Volume *vol = viewer->vol;
     guint8 lut[256];
-    g_autofree char *title = NULL;
+    g_autoptr(GString) title = g_string_new(viewer->name);
     g_autofree char *status = NULL;
 
     volume_tone_lut(vol, viewer->brightness, viewer->contrast, lut);
-    cairo_surface_flush(viewer->slice);
-    volume_render_slice(vol, viewer->z, lut, (guint32 *)cairo_image_surface_get_data(viewer->slice),
-                        cairo_image_surface_get_stride(viewer->slice));
-    cairo_surface_mark_dirty(viewer->slice);
+    for (int view = 0; view < VIEW_COUNT; view++) {
+        Pane *pane = &viewer->panes[view];
 
-    title = g_strdup_printf("%s - slice %d of %d", viewer->name, viewer->z + 1, vol->nz);
-    gtk_window_set_title(GTK_WINDOW(viewer->window), title);
+        cairo_surface_flush(pane->slice);
+        volume_render_view(vol, pane->view, pane->index, lut,
+                           (guint32 *)cairo_image_surface_get_data(pane->slice),
+                           cairo_image_surface_get_stride(pane->slice));
+        cairo_surface_mark_dirty(pane->slice);
 
-    status = g_strdup_printf("Slice %d of %d (↑↓) • Brightness %s%d (←→) • Contrast %s%d ([ ]) • R resets",
-                             viewer->z + 1, vol->nz, viewer->brightness > 0 ? "+" : "", viewer->brightness,
+        gtk_range_set_value(GTK_RANGE(pane->slider), pane->index + 1);
+        gtk_widget_queue_draw(pane->canvas);
+    }
+    update_captions(viewer);
+
+    for (int place = 0; place < VIEW_COUNT; place++) {
+        const Pane *pane = &viewer->panes[view_order[place]];
+
+        g_string_append_printf(title, "%s %s %d of %d", place == 0 ? " -" : ",", view_ids[pane->view],
+                               pane->index + 1, volume_view_slices(vol, pane->view));
+    }
+    gtk_window_set_title(GTK_WINDOW(viewer->window), title->str);
+
+    status = g_strdup_printf("Brightness %s%d (←→) • Contrast %s%d ([ ]) • R resets • "
+                             "Click in a slice to move the other one there",
+                             viewer->brightness > 0 ? "+" : "", viewer->brightness,
                              viewer->contrast > 0 ? "+" : "", viewer->contrast);
     gtk_label_set_text(GTK_LABEL(viewer->status), status);
-    gtk_range_set_value(GTK_RANGE(viewer->slider), viewer->z + 1);
-
-    gtk_widget_queue_draw(viewer->canvas);
 }
 
-static void show_slice(Viewer *viewer, int z)
+static void show_slice(Pane *pane, int index)
 {
-    viewer->z = CLAMP(z, 0, viewer->vol->nz - 1);
-    refresh(viewer);
+    pane->index = CLAMP(index, 0, volume_view_slices(pane->viewer->vol, pane->view) - 1);
+    refresh(pane->viewer);
 }
 
-/* Dragging the slider, or clicking along it, goes straight to that slice. */
+/* Dragging a slider, or clicking along it, goes straight to that slice. */
 static void on_slider_changed(GtkRange *slider, gpointer data)
 {
-    Viewer *viewer = data;
-    int z = (int)(gtk_range_get_value(slider) + 0.5) - 1;
+    Pane *pane = data;
+    int index = (int)(gtk_range_get_value(slider) + 0.5) - 1;
 
-    if (z != viewer->z)
-        show_slice(viewer, z);
+    if (index != pane->index)
+        show_slice(pane, index);
 }
 
-/* Moves the slice, the brightness or the contrast by `by`, as far as its
- * range goes. Returns whether that was all the way. */
+/* Moves the brightness, the contrast or the slice of the pane the key went
+ * down in by `by`, as far as its range goes. Returns whether that was all
+ * the way. */
 static gboolean take_step(Viewer *viewer, StepTarget target, int by)
 {
     int *value = NULL, min = -TONE_MAX, max = TONE_MAX, wanted;
 
     switch (target) {
     case STEP_SLICE:
-        value = &viewer->z;
+        value = &viewer->held_pane->index;
         min = 0;
-        max = viewer->vol->nz - 1;
+        max = volume_view_slices(viewer->vol, viewer->held_pane->view) - 1;
         break;
     case STEP_BRIGHTNESS:
         value = &viewer->brightness;
@@ -142,24 +230,77 @@ static void press_step_key(Viewer *viewer, const GdkEventKey *event, StepTarget 
     release_held_key(viewer);
     viewer->held_key = event->hardware_keycode;
     viewer->held_target = target;
+    /* A held key stays with the view it began in wherever the pointer goes. */
+    viewer->held_pane = viewer->active;
     viewer->held_step = by;
     take_step(viewer, target, by);
     viewer->hold_timer = g_timeout_add(HOLD_DELAY_MS, on_hold_timer, viewer);
 }
 
+/* Finds where in its image area the pane's slice is drawn. Both slices are
+ * drawn at the one scale, the largest at which each fits its own area. Each
+ * sits in the middle of whatever its area has left over, on whole pixels:
+ * its outer edges are not blended with the margins. */
+static void slice_area(const Pane *pane, GdkRectangle *area)
+{
+    const Viewer *viewer = pane->viewer;
+    int width = G_MAXINT, height = G_MAXINT, shown[3];
+
+    /* A window an odd number of pixels wide gives one area a pixel more. */
+    for (int view = 0; view < VIEW_COUNT; view++) {
+        width = MIN(width, gtk_widget_get_allocated_width(viewer->panes[view].canvas));
+        height = MIN(height, gtk_widget_get_allocated_height(viewer->panes[view].canvas));
+    }
+    volume_fit(viewer->vol, width, height, shown);
+    area->width = shown[0];
+    area->height = shown[pane->view == VIEW_AXIAL ? 1 : 2];
+    area->x = (gtk_widget_get_allocated_width(pane->canvas) - area->width) / 2;
+    area->y = (gtk_widget_get_allocated_height(pane->canvas) - area->height) / 2;
+}
+
+/* Draws the crosshair around the voxel in the given column and row of a
+ * slice of columns x rows voxels that is drawn in `area`. Nothing of it is
+ * drawn outside the slice. */
+static void draw_crosshair(cairo_t *cr, const GdkRectangle *area, int columns, int rows, int column, int row)
+{
+    int left = area->x + column * area->width / columns;
+    int right = MAX(area->x + (column + 1) * area->width / columns, left + 1);
+    int top = area->y + row * area->height / rows;
+    int bottom = MAX(area->y + (row + 1) * area->height / rows, top + 1);
+    /* An arm is as many pixels thick, one or two, as put it in the middle of
+     * the voxel. */
+    int across = 2 - (right - left) % 2;
+    int down = 2 - (bottom - top) % 2;
+    int x = left + (right - left - across) / 2;
+    int y = top + (bottom - top - down) / 2;
+
+    cairo_save(cr);
+    cairo_rectangle(cr, area->x, area->y, area->width, area->height);
+    cairo_clip(cr);
+    /* First the arms a pixel larger all round in black, then the arms. */
+    for (int edge = 1; edge >= 0; edge--) {
+        if (edge)
+            cairo_set_source_rgb(cr, 0, 0, 0);
+        else
+            cairo_set_source_rgb(cr, MARK_COLOUR);
+        cairo_rectangle(cr, left - CROSS_GAP - CROSS_ARM - edge, y - edge, CROSS_ARM + 2 * edge, down + 2 * edge);
+        cairo_rectangle(cr, right + CROSS_GAP - edge, y - edge, CROSS_ARM + 2 * edge, down + 2 * edge);
+        cairo_rectangle(cr, x - edge, top - CROSS_GAP - CROSS_ARM - edge, across + 2 * edge, CROSS_ARM + 2 * edge);
+        cairo_rectangle(cr, x - edge, bottom + CROSS_GAP - edge, across + 2 * edge, CROSS_ARM + 2 * edge);
+        cairo_fill(cr);
+    }
+    cairo_restore(cr);
+}
+
 static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
 {
-    Viewer *viewer = data;
-    const Volume *vol = viewer->vol;
-    int width = gtk_widget_get_allocated_width(widget);
-    int height = gtk_widget_get_allocated_height(widget);
-    int shown_w, shown_h, x, y;
+    Pane *pane = data;
+    const Volume *vol = pane->viewer->vol;
+    GdkRectangle area;
+    int columns, rows, mark, mark_top, mark_bottom;
 
-    volume_fit_slice(vol, width, height, &shown_w, &shown_h);
-    /* The slice sits in the middle of whatever the area has left over, on
-     * whole pixels: its outer edges are not blended with the margins. */
-    x = (width - shown_w) / 2;
-    y = (height - shown_h) / 2;
+    slice_area(pane, &area);
+    volume_view_size(vol, pane->view, &columns, &rows);
 
     /* The margins are black whatever the desktop's theme. */
     cairo_set_source_rgb(cr, 0, 0, 0);
@@ -168,17 +309,161 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
     /* The outline is one pixel wide and lies in the margins, so it covers no
      * voxel; a side of the slice that has no margin has no line either. */
     cairo_set_source_rgb(cr, OUTLINE_GREY, OUTLINE_GREY, OUTLINE_GREY);
-    cairo_rectangle(cr, x - 1, y - 1, shown_w + 2, shown_h + 2);
+    cairo_rectangle(cr, area.x - 1, area.y - 1, area.width + 2, area.height + 2);
     cairo_fill(cr);
 
-    cairo_translate(cr, x, y);
-    cairo_scale(cr, (double)shown_w / vol->nx, (double)shown_h / vol->ny);
-    cairo_set_source_surface(cr, viewer->slice, 0, 0);
+    /* The marks lie in the margins as well, level with the row of voxels
+     * the other view's slice cuts through and as tall as that row. */
+    mark = volume_view_cross(vol, pane->view, other_pane(pane)->index);
+    mark_top = area.y + mark * area.height / rows;
+    mark_bottom = area.y + (mark + 1) * area.height / rows;
+    cairo_set_source_rgb(cr, MARK_COLOUR);
+    cairo_rectangle(cr, area.x - MARK_LENGTH, mark_top, area.width + 2 * MARK_LENGTH,
+                    MAX(mark_bottom - mark_top, 1));
+    cairo_fill(cr);
+
+    cairo_save(cr);
+    cairo_translate(cr, area.x, area.y);
+    cairo_scale(cr, (double)area.width / columns, (double)area.height / rows);
+    cairo_set_source_surface(cr, pane->slice, 0, 0);
     /* Voxels stay crisp squares instead of being blurred together. */
     cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
-    cairo_rectangle(cr, 0, 0, vol->nx, vol->ny);
+    cairo_rectangle(cr, 0, 0, columns, rows);
     cairo_fill(cr);
+    cairo_restore(cr);
+
+    /* The voxel clicked is in one slice of this view only. */
+    if (pane->cross_slice == pane->index)
+        draw_crosshair(cr, &area, columns, rows, pane->cross_column, pane->cross_row);
     return TRUE;
+}
+
+static void redraw(Viewer *viewer)
+{
+    for (int view = 0; view < VIEW_COUNT; view++)
+        gtk_widget_queue_draw(viewer->panes[view].canvas);
+}
+
+/* Makes the pane the one whose slices the keys step, and marks it. */
+static void set_active(Pane *pane)
+{
+    Viewer *viewer = pane->viewer;
+
+    if (viewer->active == pane)
+        return;
+    viewer->active = pane;
+    update_captions(viewer);
+    for (int view = 0; view < VIEW_COUNT; view++)
+        gtk_widget_queue_draw(viewer->panes[view].frame);
+}
+
+/* The scale the slices are drawn at depends on both image areas. */
+static void on_canvas_resized(GtkWidget *widget, GdkRectangle *allocation, gpointer data)
+{
+    redraw(data);
+}
+
+/* Takes the voxel of the pane's slice at `x`, `y` of the pane's image area,
+ * or the voxel of the slice nearest to there. The other view moves to its
+ * slice through that voxel's row and has the crosshair on the voxel there,
+ * and is from then on the only view with one. */
+static void pick_voxel(Pane *pane, double x, double y)
+{
+    const Volume *vol = pane->viewer->vol;
+    Pane *other = other_pane(pane);
+    GdkRectangle area;
+    int columns, rows, column, row, index;
+
+    slice_area(pane, &area);
+    volume_view_size(vol, pane->view, &columns, &rows);
+    column = (int)floor((x - area.x) * columns / area.width);
+    row = (int)floor((y - area.y) * rows / area.height);
+    index = volume_view_cross(vol, pane->view, CLAMP(row, 0, rows - 1));
+
+    pane->cross_slice = -1;
+    other->cross_slice = index;
+    other->cross_column = CLAMP(column, 0, columns - 1);
+    /* The pane's own slice is a row of the other view's. */
+    other->cross_row = volume_view_cross(vol, other->view, pane->index);
+
+    /* A drag reports the pointer many times within one row, where only the
+     * crosshair moves. */
+    if (index != other->index)
+        show_slice(other, index);
+    else
+        redraw(pane->viewer);
+}
+
+static gboolean on_button_press(GtkWidget *widget, GdkEventButton *event, gpointer data)
+{
+    Pane *pane = data;
+    GdkRectangle area;
+
+    /* The keys follow a click, whether or not the desktop reported the
+     * pointer coming over the view first. */
+    set_active(pane);
+
+    /* A double click sends its second press again as an event of its own. */
+    if (event->button != GDK_BUTTON_PRIMARY || event->type != GDK_BUTTON_PRESS)
+        return FALSE;
+
+    /* The margins belong to no slice. */
+    slice_area(pane, &area);
+    pane->picking = event->x >= area.x && event->x < area.x + area.width && event->y >= area.y &&
+                    event->y < area.y + area.height;
+    if (pane->picking)
+        pick_voxel(pane, event->x, event->y);
+    return TRUE;
+}
+
+/* With the button still down the other view and its crosshair follow the
+ * pointer, and stay on the slice's nearest voxel while the pointer is past
+ * the slice's edge. */
+static gboolean on_motion(GtkWidget *widget, GdkEventMotion *event, gpointer data)
+{
+    Pane *pane = data;
+
+    if (pane->picking && (event->state & GDK_BUTTON1_MASK))
+        pick_voxel(pane, event->x, event->y);
+    return TRUE;
+}
+
+static gboolean on_button_release(GtkWidget *widget, GdkEventButton *event, gpointer data)
+{
+    Pane *pane = data;
+
+    if (event->button == GDK_BUTTON_PRIMARY)
+        pane->picking = FALSE;
+    return TRUE;
+}
+
+/* The pointer has come over a view's image, slider or caption. */
+static gboolean on_enter(GtkWidget *widget, GdkEventCrossing *event, gpointer data)
+{
+    set_active(data);
+    return FALSE;
+}
+
+/* Draws the border of the view the keys step, over the window background
+ * that the frame has there. */
+static gboolean on_draw_border(GtkWidget *widget, cairo_t *cr, gpointer data)
+{
+    const Pane *pane = data;
+    GdkRGBA colour = ACTIVE_COLOUR, highlight;
+    int width = gtk_widget_get_allocated_width(widget);
+    int height = gtk_widget_get_allocated_height(widget);
+
+    if (pane != pane->viewer->active)
+        return FALSE;
+    if (gtk_style_context_lookup_color(gtk_widget_get_style_context(widget), "theme_selected_bg_color",
+                                       &highlight))
+        colour = highlight;
+    gdk_cairo_set_source_rgba(cr, &colour);
+    cairo_rectangle(cr, 0, 0, width, height);
+    cairo_rectangle(cr, PANE_BORDER, PANE_BORDER, width - 2 * PANE_BORDER, height - 2 * PANE_BORDER);
+    cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+    cairo_fill(cr);
+    return FALSE;
 }
 
 static gboolean on_key(GtkWidget *widget, GdkEventKey *event, gpointer data)
@@ -215,10 +500,10 @@ static gboolean on_key(GtkWidget *widget, GdkEventKey *event, gpointer data)
         press_step_key(viewer, event, STEP_SLICE, -1);
         return TRUE;
     case GDK_KEY_Home:
-        show_slice(viewer, 0);
+        show_slice(viewer->active, 0);
         return TRUE;
     case GDK_KEY_End:
-        show_slice(viewer, viewer->vol->nz - 1);
+        show_slice(viewer->active, volume_view_slices(viewer->vol, viewer->active->view) - 1);
         return TRUE;
     case GDK_KEY_q:
     case GDK_KEY_Escape:
@@ -252,9 +537,10 @@ static void on_destroy(GtkWidget *widget, gpointer data)
     gtk_main_quit();
 }
 
+/* The wheel steps the slices of the view it is turned over. */
 static gboolean on_scroll(GtkWidget *widget, GdkEventScroll *event, gpointer data)
 {
-    Viewer *viewer = data;
+    Pane *pane = data;
     int step = 0;
 
     if (event->direction == GDK_SCROLL_UP)
@@ -262,12 +548,12 @@ static gboolean on_scroll(GtkWidget *widget, GdkEventScroll *event, gpointer dat
     else if (event->direction == GDK_SCROLL_DOWN)
         step = -1;
     else if (gdk_event_is_scroll_stop_event((GdkEvent *)event))
-        viewer->scroll_pending = 0; /* each trackpad swipe starts afresh */
+        pane->scroll_pending = 0; /* each trackpad swipe starts afresh */
     else if (event->direction == GDK_SCROLL_SMOOTH)
-        step = -scroll_notches(&viewer->scroll_pending, event->delta_y);
+        step = -scroll_notches(&pane->scroll_pending, event->delta_y);
 
     if (step != 0)
-        show_slice(viewer, viewer->z + step);
+        show_slice(pane, pane->index + step);
     return TRUE;
 }
 
@@ -287,15 +573,94 @@ static char *default_volume_path(void)
     return g_strdup(DEFAULT_VOLUME);
 }
 
+/* Makes one view's column of the window: its image area, with its slider
+ * and its caption under it and the border around them. */
+static GtkWidget *build_pane(Viewer *viewer, View view, GtkCssProvider *slider_css)
+{
+    Pane *pane = &viewer->panes[view];
+    GtkWidget *column = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    int slices = volume_view_slices(viewer->vol, view);
+    int columns, rows;
+
+    pane->viewer = viewer;
+    pane->view = view;
+    pane->index = slices / 2;
+    pane->cross_slice = -1;
+    volume_view_size(viewer->vol, view, &columns, &rows);
+    pane->slice = cairo_image_surface_create(CAIRO_FORMAT_RGB24, columns, rows);
+
+    /* The event box hears of the pointer coming over any part of the column,
+     * and is what shows around it. The border is drawn after the box's own
+     * background. */
+    pane->frame = gtk_event_box_new();
+    gtk_widget_add_events(pane->frame, GDK_ENTER_NOTIFY_MASK);
+    g_signal_connect(pane->frame, "enter-notify-event", G_CALLBACK(on_enter), pane);
+    g_signal_connect_after(pane->frame, "draw", G_CALLBACK(on_draw_border), pane);
+    g_object_set(column, "margin", PANE_BORDER, NULL);
+    gtk_container_add(GTK_CONTAINER(pane->frame), column);
+
+    pane->canvas = gtk_drawing_area_new();
+    gtk_widget_set_name(pane->canvas, view_ids[view]);
+    gtk_widget_add_events(pane->canvas, GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK | GDK_BUTTON_PRESS_MASK |
+                                            GDK_BUTTON_RELEASE_MASK | GDK_BUTTON1_MOTION_MASK);
+    g_signal_connect(pane->canvas, "draw", G_CALLBACK(on_draw), pane);
+    g_signal_connect(pane->canvas, "size-allocate", G_CALLBACK(on_canvas_resized), viewer);
+    g_signal_connect(pane->canvas, "scroll-event", G_CALLBACK(on_scroll), pane);
+    g_signal_connect(pane->canvas, "button-press-event", G_CALLBACK(on_button_press), pane);
+    g_signal_connect(pane->canvas, "motion-notify-event", G_CALLBACK(on_motion), pane);
+    g_signal_connect(pane->canvas, "button-release-event", G_CALLBACK(on_button_release), pane);
+    gtk_box_pack_start(GTK_BOX(column), pane->canvas, TRUE, TRUE, 0);
+
+    pane->slider = gtk_scale_new(GTK_ORIENTATION_HORIZONTAL, gtk_adjustment_new(1, 1, slices, 1, 1, 0));
+    gtk_scale_set_draw_value(GTK_SCALE(pane->slider), FALSE);
+    gtk_range_set_round_digits(GTK_RANGE(pane->slider), 0);
+    /* The slider is for the pointer. Were it to take the keyboard focus, it
+     * would show a focus ring and act on keys the viewer leaves unused. */
+    gtk_widget_set_can_focus(pane->slider, FALSE);
+    gtk_style_context_add_provider(gtk_widget_get_style_context(pane->slider), GTK_STYLE_PROVIDER(slider_css),
+                                   GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_signal_connect(pane->slider, "value-changed", G_CALLBACK(on_slider_changed), pane);
+    /* Scrolling over the slider counts notches the same way as over the
+     * image, where the slider itself would move by fractions of a slice. */
+    g_signal_connect(pane->slider, "scroll-event", G_CALLBACK(on_scroll), pane);
+    gtk_box_pack_start(GTK_BOX(column), pane->slider, FALSE, FALSE, 0);
+
+    pane->caption = gtk_label_new(NULL);
+    /* Otherwise the captions set the window's minimum width. */
+    gtk_label_set_ellipsize(GTK_LABEL(pane->caption), PANGO_ELLIPSIZE_END);
+    gtk_box_pack_start(GTK_BOX(column), pane->caption, FALSE, FALSE, 0);
+
+    return pane->frame;
+}
+
+/* Gives the size of the screen less its panels and docks, or no limit where
+ * the display does not say. */
+static void screen_room(GtkWidget *window, int *width, int *height)
+{
+    GdkDisplay *display = gtk_widget_get_display(window);
+    GdkMonitor *monitor = gdk_display_get_primary_monitor(display);
+    GdkRectangle workarea;
+
+    if (monitor == NULL)
+        monitor = gdk_display_get_monitor(display, 0);
+    if (monitor == NULL) {
+        *width = *height = G_MAXINT;
+        return;
+    }
+    gdk_monitor_get_workarea(monitor, &workarea);
+    *width = workarea.width;
+    *height = workarea.height;
+}
+
 int main(int argc, char **argv)
 {
     Viewer viewer = { 0 };
     g_autofree char *path = NULL;
     g_autoptr(GError) error = NULL;
-    GtkWidget *box;
+    GtkWidget *box, *columns;
     GtkCssProvider *css;
-    int slider_height, status_height;
-    int slice_w, slice_h, margin;
+    int room_w, room_h, strip_height = 0, height;
+    int shown[3], slice_w, slice_h, margin;
 
     if (!gtk_init_check(&argc, &argv)) {
         g_printerr("volume-viewer: cannot open a display (is DISPLAY or WAYLAND_DISPLAY set?)\n");
@@ -306,7 +671,7 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
-    /* A click beside the slider's handle goes to the slice there. Desktops
+    /* A click beside a slider's handle goes to the slice there. Desktops
      * can turn that off, and the click then moves one slice towards it. */
     g_object_set(gtk_settings_get_default(), "gtk-primary-button-warps-slider", TRUE, NULL);
 
@@ -317,7 +682,6 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
     viewer.name = g_path_get_basename(path);
-    viewer.slice = cairo_image_surface_create(CAIRO_FORMAT_RGB24, viewer.vol->nx, viewer.vol->ny);
 
     viewer.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     g_signal_connect(viewer.window, "destroy", G_CALLBACK(on_destroy), &viewer);
@@ -328,30 +692,18 @@ int main(int argc, char **argv)
     box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(GTK_CONTAINER(viewer.window), box);
 
-    viewer.canvas = gtk_drawing_area_new();
-    gtk_widget_add_events(viewer.canvas, GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK);
-    g_signal_connect(viewer.canvas, "draw", G_CALLBACK(on_draw), &viewer);
-    g_signal_connect(viewer.canvas, "scroll-event", G_CALLBACK(on_scroll), &viewer);
-    gtk_box_pack_start(GTK_BOX(box), viewer.canvas, TRUE, TRUE, 0);
+    /* The two views share the window's width evenly. */
+    columns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_box_set_homogeneous(GTK_BOX(columns), TRUE);
+    gtk_box_pack_start(GTK_BOX(box), columns, TRUE, TRUE, 0);
 
-    viewer.slider = gtk_scale_new(GTK_ORIENTATION_HORIZONTAL,
-                                  gtk_adjustment_new(1, 1, viewer.vol->nz, 1, 1, 0));
-    gtk_scale_set_draw_value(GTK_SCALE(viewer.slider), FALSE);
-    gtk_range_set_round_digits(GTK_RANGE(viewer.slider), 0);
-    /* The slider is for the pointer. Were it to take the keyboard focus, it
-     * would show a focus ring and act on keys the viewer leaves unused. */
-    gtk_widget_set_can_focus(viewer.slider, FALSE);
     /* Themes pad a slider to about three times the height of its handle. */
     css = gtk_css_provider_new();
     gtk_css_provider_load_from_data(css, "scale { padding-top: 6px; padding-bottom: 6px; }", -1, NULL);
-    gtk_style_context_add_provider(gtk_widget_get_style_context(viewer.slider), GTK_STYLE_PROVIDER(css),
-                                   GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    for (int place = 0; place < VIEW_COUNT; place++)
+        gtk_box_pack_start(GTK_BOX(columns), build_pane(&viewer, view_order[place], css), TRUE, TRUE, 0);
     g_object_unref(css);
-    g_signal_connect(viewer.slider, "value-changed", G_CALLBACK(on_slider_changed), &viewer);
-    /* Scrolling over the slider counts notches the same way as over the
-     * image, where the slider itself would move by fractions of a slice. */
-    g_signal_connect(viewer.slider, "scroll-event", G_CALLBACK(on_scroll), &viewer);
-    gtk_box_pack_start(GTK_BOX(box), viewer.slider, FALSE, FALSE, 0);
+    viewer.active = &viewer.panes[VIEW_AXIAL];
 
     viewer.status = gtk_label_new(NULL);
     /* Otherwise the full status text sets the window's minimum width. */
@@ -359,29 +711,41 @@ int main(int argc, char **argv)
     g_object_set(viewer.status, "margin", 6, NULL);
     gtk_box_pack_start(GTK_BOX(box), viewer.status, FALSE, FALSE, 0);
 
-    show_slice(&viewer, viewer.vol->nz / 2);
+    refresh(&viewer);
     gtk_widget_show_all(box);
 
-    /* Open with the slice at the size it takes within 640 x 640 and a margin
-     * around it. A slice of very few voxels would grow into that margin, so
-     * it gets the widest margin it leaves alone. */
-    gtk_widget_get_preferred_height(viewer.slider, NULL, &slider_height);
-    gtk_widget_get_preferred_height(viewer.status, NULL, &status_height);
-    volume_fit_slice(viewer.vol, 640, 640, &slice_w, &slice_h);
-    for (margin = OPENING_MARGIN; margin > 0; margin--) {
-        int w, h;
+    /* Under the image areas the sliders, the captions and the status line
+     * keep their heights at every size of window. */
+    gtk_widget_get_preferred_height(viewer.panes[VIEW_AXIAL].slider, NULL, &height);
+    strip_height += height;
+    gtk_widget_get_preferred_height(viewer.panes[VIEW_AXIAL].caption, NULL, &height);
+    strip_height += height;
+    gtk_widget_get_preferred_height(viewer.status, NULL, &height);
+    strip_height += height;
 
-        volume_fit_slice(viewer.vol, slice_w + 2 * margin, slice_h + 2 * margin, &w, &h);
-        if (w == slice_w && h == slice_h)
+    screen_room(viewer.window, &room_w, &room_h);
+    slice_w = MIN(OPENING_SLICE, (room_w - FRAME_WIDTH) / 2 - 2 * (PANE_BORDER + OPENING_MARGIN));
+    slice_h = MIN(OPENING_SLICE, room_h - FRAME_HEIGHT - strip_height - 2 * (PANE_BORDER + OPENING_MARGIN));
+    volume_fit(viewer.vol, MAX(slice_w, 1), MAX(slice_h, 1), shown);
+    slice_w = shown[0];
+    slice_h = MAX(shown[1], shown[2]);
+    /* Slices of very few voxels would grow into the margin, so they get the
+     * widest margin they leave alone. */
+    for (margin = OPENING_MARGIN; margin > 0; margin--) {
+        int larger[3];
+
+        volume_fit(viewer.vol, slice_w + 2 * margin, slice_h + 2 * margin, larger);
+        if (larger[0] == shown[0] && larger[1] == shown[1] && larger[2] == shown[2])
             break;
     }
-    gtk_window_set_default_size(GTK_WINDOW(viewer.window), slice_w + 2 * margin,
-                                slice_h + 2 * margin + slider_height + status_height);
+    gtk_window_set_default_size(GTK_WINDOW(viewer.window), 2 * (slice_w + 2 * (margin + PANE_BORDER)),
+                                slice_h + 2 * (margin + PANE_BORDER) + strip_height);
 
     gtk_widget_show_all(viewer.window);
     gtk_main();
 
-    cairo_surface_destroy(viewer.slice);
+    for (int view = 0; view < VIEW_COUNT; view++)
+        cairo_surface_destroy(viewer.panes[view].slice);
     volume_free(viewer.vol);
     g_free(viewer.name);
     return EXIT_SUCCESS;

@@ -1,18 +1,24 @@
 /* GTK module for the window test. Xvfb has no device that scrolls in
- * fractions of a notch, so on SIGUSR1 this gives the viewer's image area the
- * scroll events listed in the file $SCROLL_INJECT_FILE, then removes the
- * file. Each word in it is a vertical scroll distance, or `stop` for the
- * fingers leaving a trackpad. */
+ * fractions of a notch, so on SIGUSR1 this gives one of the viewer's image
+ * areas the scroll events listed in the file $SCROLL_INJECT_FILE, then
+ * removes the file. Its first word is the name of the image area, `axial` or
+ * `coronal`. Each word after it is a vertical scroll distance, or `stop` for
+ * the fingers leaving a trackpad. */
 #include <glib-unix.h>
 #include <glib/gstdio.h>
 #include <gtk/gtk.h>
 
+typedef struct {
+    const char *name;
+    GtkWidget *canvas;
+} Search;
+
 static void find_drawing_area(GtkWidget *widget, gpointer data)
 {
-    GtkWidget **found = data;
+    Search *search = data;
 
-    if (GTK_IS_DRAWING_AREA(widget))
-        *found = widget;
+    if (GTK_IS_DRAWING_AREA(widget) && g_str_equal(gtk_widget_get_name(widget), search->name))
+        search->canvas = widget;
     else if (GTK_IS_CONTAINER(widget))
         gtk_container_foreach(GTK_CONTAINER(widget), find_drawing_area, data);
 }
@@ -34,21 +40,26 @@ static void send_scroll(GtkWidget *canvas, double delta_y, gboolean is_stop)
 static gboolean on_signal(gpointer data)
 {
     const char *path = g_getenv("SCROLL_INJECT_FILE");
-    GList *toplevels = gtk_window_list_toplevels();
-    GtkWidget *canvas = NULL;
     g_autofree char *text = NULL;
 
-    g_list_foreach(toplevels, (GFunc)find_drawing_area, &canvas);
-    g_list_free(toplevels);
+    if (path != NULL && g_file_get_contents(path, &text, NULL, NULL)) {
+        g_auto(GStrv) words = g_strsplit_set(g_strstrip(text), " \n", -1);
+        GList *toplevels = gtk_window_list_toplevels();
+        Search search = { words[0], NULL };
 
-    if (canvas != NULL && path != NULL && g_file_get_contents(path, &text, NULL, NULL)) {
-        g_auto(GStrv) words = g_strsplit_set(text, " \n", -1);
+        if (search.name != NULL)
+            g_list_foreach(toplevels, (GFunc)find_drawing_area, &search);
+        g_list_free(toplevels);
 
-        for (int i = 0; words[i] != NULL; i++) {
+        /* The file stays where there is no such image area, and the test
+         * fails for that. */
+        if (search.canvas == NULL)
+            return G_SOURCE_CONTINUE;
+        for (int i = 1; words[i] != NULL; i++) {
             if (g_str_equal(words[i], "stop"))
-                send_scroll(canvas, 0, TRUE);
+                send_scroll(search.canvas, 0, TRUE);
             else if (*words[i] != '\0')
-                send_scroll(canvas, g_ascii_strtod(words[i], NULL), FALSE);
+                send_scroll(search.canvas, g_ascii_strtod(words[i], NULL), FALSE);
         }
         g_remove(path);
     }

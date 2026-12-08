@@ -204,41 +204,66 @@ void volume_tone_lut(const Volume *vol, int brightness, int contrast, guint8 lut
     }
 }
 
-void volume_fit_slice(const Volume *vol, int width, int height, int *shown_w, int *shown_h)
+int volume_view_slices(const Volume *vol, View view)
 {
-    double fine = MIN(vol->spacing[0], vol->spacing[1]);
-    double slice_w = vol->nx * vol->spacing[0];
-    double slice_h = vol->ny * vol->spacing[1];
-    /* Pixels per unit of spacing at which the slice would fit exactly. */
-    double scale = MIN(width / slice_w, height / slice_h);
+    return view == VIEW_AXIAL ? vol->nz : vol->ny;
+}
 
-    /* `zoom` is the pixels across a voxel on its finer axis. Rounding the
+void volume_view_size(const Volume *vol, View view, int *columns, int *rows)
+{
+    *columns = vol->nx;
+    *rows = view == VIEW_AXIAL ? vol->ny : vol->nz;
+}
+
+int volume_view_cross(const Volume *vol, View view, int row_or_slice)
+{
+    /* Axial rows run down along y. Coronal rows run down from the last z. */
+    return view == VIEW_AXIAL ? row_or_slice : vol->nz - 1 - row_or_slice;
+}
+
+void volume_fit(const Volume *vol, int width, int height, int shown[3])
+{
+    const int voxels[3] = { vol->nx, vol->ny, vol->nz };
+    const double *spacing = vol->spacing;
+    double fine = MIN(MIN(spacing[0], spacing[1]), spacing[2]);
+    /* Pixels per unit of spacing at which the slices would fit exactly: both
+     * are as wide as the volume's x, and the taller one decides the height. */
+    double scale = MIN(width / (voxels[0] * spacing[0]),
+                       height / MAX(voxels[1] * spacing[1], voxels[2] * spacing[2]));
+
+    /* `zoom` is the pixels across a voxel on its finest axis. Rounding a
      * coarser axis to whole pixels can save up to half a pixel a voxel, so
      * the search starts one above the exact fit. */
     for (int zoom = (int)(scale * fine) + 1; zoom >= 1; zoom--) {
-        int w = vol->nx * (int)(zoom * vol->spacing[0] / fine + 0.5);
-        int h = vol->ny * (int)(zoom * vol->spacing[1] / fine + 0.5);
+        int size[3];
 
-        if (w <= width && h <= height) {
-            *shown_w = w;
-            *shown_h = h;
+        for (int axis = 0; axis < 3; axis++)
+            size[axis] = voxels[axis] * (int)(zoom * spacing[axis] / fine + 0.5);
+        if (size[0] <= width && size[1] <= height && size[2] <= height) {
+            memcpy(shown, size, sizeof size);
             return;
         }
     }
 
-    *shown_w = MAX((int)(slice_w * scale + 0.5), 1);
-    *shown_h = MAX((int)(slice_h * scale + 0.5), 1);
+    for (int axis = 0; axis < 3; axis++)
+        shown[axis] = MAX((int)(voxels[axis] * spacing[axis] * scale + 0.5), 1);
 }
 
-void volume_render_slice(const Volume *vol, int z, const guint8 lut[256], guint32 *pixels, int stride)
+void volume_render_view(const Volume *vol, View view, int index, const guint8 lut[256], guint32 *pixels,
+                        int stride)
 {
-    for (int y = 0; y < vol->ny; y++) {
-        guint32 *row = (guint32 *)((guint8 *)pixels + (gsize)y * stride);
+    int columns, rows;
 
-        for (int x = 0; x < vol->nx; x++) {
+    volume_view_size(vol, view, &columns, &rows);
+    for (int row = 0; row < rows; row++) {
+        guint32 *out = (guint32 *)((guint8 *)pixels + (gsize)row * stride);
+        int y = view == VIEW_AXIAL ? row : index;
+        int z = view == VIEW_AXIAL ? index : volume_view_cross(vol, view, row);
+
+        for (int x = 0; x < columns; x++) {
             guint32 grey = lut[volume_at(vol, x, y, z)];
 
-            row[x] = 0xFF000000u | grey << 16 | grey << 8 | grey;
+            out[x] = 0xFF000000u | grey << 16 | grey << 8 | grey;
         }
     }
 }

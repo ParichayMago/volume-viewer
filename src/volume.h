@@ -29,15 +29,35 @@ static inline guint8 volume_at(const Volume *vol, int x, int y, int z)
  * never merge into one grey. */
 void volume_tone_lut(const Volume *vol, int brightness, int contrast, guint8 lut[256]);
 
-/* Gives the size in pixels at which a slice is shown in an area of `width` x
- * `height` pixels: the largest at which the whole slice fits and every voxel
- * is the same whole number of pixels wide and of pixels high. With equal x
- * and y spacing voxels are square; otherwise they are the whole numbers of
- * pixels nearest the voxel's shape. An area too small for one pixel a voxel
- * gets the whole slice all the same, at less than that. */
-void volume_fit_slice(const Volume *vol, int width, int height, int *shown_w, int *shown_h);
+/* The slices the viewer shows side by side. An axial slice has x across and y
+ * down, and there is one for every z. A coronal slice has x across and z up,
+ * so that the first axial slice is its bottom row, and there is one for
+ * every y. */
+typedef enum { VIEW_AXIAL, VIEW_CORONAL, VIEW_COUNT } View;
 
-/* Writes slice `z` as nx*ny grey 0xFFRRGGBB pixels, rows `stride` bytes apart. */
-void volume_render_slice(const Volume *vol, int z, const guint8 lut[256], guint32 *pixels, int stride);
+/* The number of slices `view` has. */
+int volume_view_slices(const Volume *vol, View view);
+
+/* The voxels across and down a slice of `view`. */
+void volume_view_size(const Volume *vol, View view, int *columns, int *rows);
+
+/* Every row of a slice of `view` is where one slice of the other view cuts
+ * through it. Given the row, this returns that slice of the other view; given
+ * a slice of the other view, it returns the row. */
+int volume_view_cross(const Volume *vol, View view, int row_or_slice);
+
+/* Gives the size in pixels of the volume along x, y and z at which the axial
+ * slice (x by y) and the coronal slice (x by z) are shown, each in an area of
+ * its own of `width` x `height` pixels: the largest at which both slices fit
+ * whole and every voxel is the same whole number of pixels along each axis in
+ * both. With equal spacing voxels are square; otherwise they are the whole
+ * numbers of pixels nearest the voxel's shape. An area too small for one
+ * pixel a voxel gets the slices whole all the same, at less than that. */
+void volume_fit(const Volume *vol, int width, int height, int shown[3]);
+
+/* Writes slice `index` of `view` as columns*rows grey 0xFFRRGGBB pixels, rows
+ * `stride` bytes apart. */
+void volume_render_view(const Volume *vol, View view, int index, const guint8 lut[256], guint32 *pixels,
+                        int stride);
 
 #endif
