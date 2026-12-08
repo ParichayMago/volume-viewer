@@ -1,0 +1,15 @@
+{
+  "file": "phantom.raw",
+  "dimensions": [
+    40,
+    40,
+    40
+  ],
+  "type": "uint8",
+  "layout": "x fastest, then y, then z",
+  "spacing_mm": [
+    1,
+    1,
+    1
+  ]
+}
