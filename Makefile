@@ -29,13 +29,17 @@ build/scroll_inject.so: tests/scroll_inject.c
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(GTK_CFLAGS) -shared -fPIC -o $@ tests/scroll_inject.c $(GTK_LIBS)
 
+build/screenshot: tests/screenshot.c
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(GTK_CFLAGS) -o $@ tests/screenshot.c $(GTK_LIBS)
+
 run: $(VIEWER)
 	$(VIEWER)
 
-test: $(VIEWER) build/test_volume build/test_scroll build/scroll_inject.so
+test: $(VIEWER) build/test_volume build/test_scroll build/scroll_inject.so build/screenshot
 	build/test_volume
 	build/test_scroll
-	tests/window_test.sh $(VIEWER) build/scroll_inject.so
+	tests/window_test.sh $(VIEWER) build/scroll_inject.so build/screenshot
 
 clean:
 	rm -rf build

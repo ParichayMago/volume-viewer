@@ -7,7 +7,12 @@ set -euo pipefail
 
 viewer=$(realpath "${1:-build/volume-viewer}")
 scroll_inject=$(realpath "${2:-build/scroll_inject.so}")
+screenshot=$(realpath "${3:-build/screenshot}")
 cd "$(dirname "$0")/.."
+
+for tool in Xvfb xdotool xset python3; do
+    command -v "$tool" >/dev/null || { echo "FAIL: the window test needs $tool, which is not installed"; exit 1; }
+done
 
 work=$(mktemp -d)
 xvfb_pid=
@@ -92,7 +97,7 @@ scroll_smooth() {
 # left and right ends, and where along it the handle is.
 slider_state() {
     sleep 0.5
-    scrot --overwrite --window "$window" "$work/shot.png"
+    "$screenshot" "$window" "$work/shot.png"
     python3 - "$work/shot.png" <<'EOF'
 import sys
 import gi
@@ -161,7 +166,7 @@ expect_slice_near() {
 # grey, then how many of those further out are not black.
 count_greys() {
     sleep 0.5
-    scrot --overwrite --window "$window" "$work/shot.png"
+    "$screenshot" "$window" "$work/shot.png"
     python3 - "$work/shot.png" "$1" <<'EOF'
 import sys
 import gi
@@ -234,7 +239,7 @@ expect_hard_edges() {
 # of margin before the slice).
 sample_shapes() {
     sleep 0.5
-    scrot --overwrite --window "$window" "$work/shot.png"
+    "$screenshot" "$window" "$work/shot.png"
     python3 - "$work/shot.png" <<'EOF'
 import sys
 import gi

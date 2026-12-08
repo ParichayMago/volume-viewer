@@ -30,7 +30,7 @@ Brightness and contrast each have 10 steps either side of neutral, shown in the 
 
 To open another volume, pass its `.raw` file (with a `.json` of the same name beside it) or the `.json` itself: `build/volume-viewer path/to/volume.raw`. Only `uint8` volumes are supported.
 
-`make test` runs the loader and scroll tests and a headless check that starts the viewer under Xvfb, screenshots the window, and drives brightness, contrast, resizing, slice stepping, the slice slider and held slice, brightness and contrast keys with xdotool. Xvfb has no trackpad, so the check loads a small GTK module (`tests/scroll_inject.c`) into the viewer to hand it a trackpad's scroll events.
+`make test` runs the loader and scroll tests and a headless check that starts the viewer under Xvfb, screenshots the window, and drives brightness, contrast, resizing, slice stepping, the slice slider and held slice, brightness and contrast keys with xdotool. Xvfb has no trackpad, so the check loads a small GTK module (`tests/scroll_inject.c`) into the viewer to hand it a trackpad's scroll events. The screenshots are taken by a small GDK program (`tests/screenshot.c`) built along with the tests, so no screenshot tool has to be installed. Besides the GTK 3 development files, the check needs Xvfb, xdotool, xset and Python 3 with the GObject introspection bindings for GdkPixbuf.
 
 ## Environment
 
