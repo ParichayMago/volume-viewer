@@ -8,7 +8,7 @@ fixtures/phantom.raw and phantom.json contain a small unsigned-byte volume with 
 make run    # builds build/volume-viewer and opens fixtures/phantom.raw
 ```
 
-The window opens on the middle axial slice, where the sphere and the box are both visible. The slice always fills the window with square voxels, so when the window is not the slice's shape the overflowing edges are cropped equally on both sides.
+The window opens on the middle axial slice, where the sphere and the box are both visible. The whole slice always fits inside the window and is never cropped. Every voxel is drawn the same whole number of screen pixels across, the most that fit, so the slice grows in steps as the window does; it is centred, and whatever the window has left over is black margin around it. A thin dim grey outline in the margin marks the slice's edge, which a black background would otherwise lose against the black around it; it is drawn outside the slice and covers no voxel, so a side of the slice that reaches the window's edge has no line. The window opens 8 pixels larger than the slice on every side, with the whole outline in view; that margin is not kept when the window is resized. Voxels are square when the volume's x and y spacing are equal, and otherwise the whole numbers of pixels nearest their shape. Only a window with less than one pixel for each voxel shrinks the slice further, to keep it whole.
 
 | Keys | Action |
 | --- | --- |

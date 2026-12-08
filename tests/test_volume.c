@@ -141,6 +141,59 @@ static void test_rejects_missing_file(void)
     g_assert_nonnull(error);
 }
 
+static void expect_fit(const Volume *vol, int width, int height, int want_w, int want_h)
+{
+    int w = -1, h = -1;
+
+    volume_fit_slice(vol, width, height, &w, &h);
+    g_assert_cmpint(w, ==, want_w);
+    g_assert_cmpint(h, ==, want_h);
+}
+
+/* A slice is shown at the largest whole number of pixels a voxel at which
+ * all of it fits. */
+static void test_slice_fits_at_whole_pixels_a_voxel(void)
+{
+    Volume square = { .nx = 40, .ny = 40, .nz = 1, .spacing = { 1, 1, 1 } };
+    Volume oblong = { .nx = 50, .ny = 20, .nz = 1, .spacing = { 0.7, 0.7, 1 } };
+
+    expect_fit(&square, 640, 640, 640, 640);
+    expect_fit(&square, 900, 449, 440, 440); /* 11.2 pixels a voxel fit */
+    expect_fit(&square, 400, 649, 400, 400);
+    expect_fit(&square, 439, 2000, 400, 400);
+    expect_fit(&square, 40, 79, 40, 40);
+
+    expect_fit(&oblong, 400, 700, 400, 160);
+    expect_fit(&oblong, 640, 640, 600, 240);
+    expect_fit(&oblong, 2000, 59, 100, 40);
+}
+
+/* Voxels twice as long as wide take twice as many pixels that way; other
+ * shapes take the nearest whole numbers of pixels. */
+static void test_slice_fit_follows_the_spacing(void)
+{
+    Volume doubled = { .nx = 40, .ny = 20, .nz = 1, .spacing = { 0.5, 1, 1 } };
+    Volume uneven = { .nx = 40, .ny = 20, .nz = 1, .spacing = { 1, 1.4, 1 } };
+
+    expect_fit(&doubled, 400, 400, 400, 400);
+    expect_fit(&doubled, 130, 400, 120, 120);
+
+    expect_fit(&uneven, 1000, 1000, 1000, 700); /* 25 x 35 pixels a voxel */
+    expect_fit(&uneven, 400, 400, 400, 280);
+    /* 3 x 4 pixels a voxel fit although 3 x 4.2 would not. */
+    expect_fit(&uneven, 120, 81, 120, 80);
+}
+
+/* An area with less than a pixel a voxel still gets the whole slice. */
+static void test_slice_fits_a_small_area_whole(void)
+{
+    Volume vol = { .nx = 40, .ny = 20, .nz = 1, .spacing = { 1, 1, 1 } };
+
+    expect_fit(&vol, 30, 100, 30, 15);
+    expect_fit(&vol, 100, 10, 20, 10);
+    expect_fit(&vol, 1, 1, 1, 1);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -151,6 +204,9 @@ int main(int argc, char **argv)
                     test_shapes_stay_distinct_at_every_tone_setting);
     g_test_add_func("/volume/brightness-and-contrast-change-the-greys",
                     test_brightness_and_contrast_change_the_greys);
+    g_test_add_func("/volume/slice-fits-at-whole-pixels-a-voxel", test_slice_fits_at_whole_pixels_a_voxel);
+    g_test_add_func("/volume/slice-fit-follows-the-spacing", test_slice_fit_follows_the_spacing);
+    g_test_add_func("/volume/slice-fits-a-small-area-whole", test_slice_fits_a_small_area_whole);
     g_test_add_func("/volume/rejects-wrong-size", test_rejects_wrong_size);
     g_test_add_func("/volume/rejects-missing-file", test_rejects_missing_file);
     return g_test_run();

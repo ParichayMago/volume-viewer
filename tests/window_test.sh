@@ -106,8 +106,8 @@ width, height = pixbuf.get_width(), pixbuf.get_height()
 def pixel(x, y):
     return tuple(data[y * stride + x * channels : y * stride + x * channels + 3])
 
-# The slice's left column is one of its three greys; under it the column has
-# the window's own background colour.
+# The image area's left column is black margin; under it the column has the
+# window's own background colour.
 top = next(y for y in range(height) if pixel(0, y) not in ((0, 0, 0), (130, 130, 130), (255, 255, 255)))
 background = pixel(0, top)
 
@@ -148,14 +148,21 @@ expect_slice_near() {
         { echo "FAIL: $what shows slice $got, expected about $want"; exit 1; }
 }
 
-# Prints how many black, mid-grey, white and other pixels a screenshot of the
-# window has, then the width and height of the area the grey pixels span, then
-# how many of the other pixels lie in the slice, above the slider and the
-# status line.
+# Finds the slice in a screenshot of the window, as the rectangle inside the
+# dim grey outline around it, or up to the edge of the image area where the
+# slice has no margin, in an image area of the given height. The slice
+# has to be at neutral brightness and contrast. Prints how many black,
+# mid-grey, white and other pixels that rectangle has, then the width and
+# height of the area the grey pixels span, then the rectangle's left, top,
+# width and height, then how many of its pixels differ from the first pixel of
+# their voxel, taking each of the slice's 40 x 40 voxels for a block of the
+# same whole number of pixels. Of the area outside the rectangle, it prints
+# how many of the pixels right against the rectangle are not the outline's
+# grey, then how many of those further out are not black.
 count_greys() {
     sleep 0.5
     scrot --overwrite --window "$window" "$work/shot.png"
-    python3 - "$work/shot.png" <<'EOF'
+    python3 - "$work/shot.png" "$1" <<'EOF'
 import sys
 import gi
 gi.require_version("GdkPixbuf", "2.0")
@@ -163,28 +170,56 @@ from gi.repository import GdkPixbuf
 
 pixbuf = GdkPixbuf.Pixbuf.new_from_file(sys.argv[1])
 data, channels, stride = pixbuf.get_pixels(), pixbuf.get_n_channels(), pixbuf.get_rowstride()
+width, height = pixbuf.get_width(), pixbuf.get_height()
+area_height = int(sys.argv[2])
 grey = (130, 130, 130)
 counts = {(0, 0, 0): 0, grey: 0, (255, 255, 255): 0}
-other = 0
-in_slice = None
+outline = (80, 80, 80)
+
+def pixel(x, y):
+    return tuple(data[y * stride + x * channels : y * stride + x * channels + 3])
+
+# The slice is centred in the image area, so it runs from the area's middle
+# out to the outline, both along the area's middle column and along the row
+# through the middle of the slice. Where it has no margin there is no outline
+# and it runs to the area's edge. None of the slice's greys is the outline's.
+def between_outline(line):
+    first = last = len(line) // 2
+    while first > 0 and line[first - 1] != outline:
+        first -= 1
+    while last < len(line) - 1 and line[last + 1] != outline:
+        last += 1
+    return first, last
+
+top, bottom = between_outline([pixel(width // 2, y) for y in range(area_height)])
+left, right = between_outline([pixel(x, (top + bottom) // 2) for x in range(width)])
+
+voxel = max((right - left + 1) // 40, 1)
+other = uneven = 0
 grey_xs, grey_ys = set(), set()
-for y in range(pixbuf.get_height()):
-    row = data[y * stride : y * stride + pixbuf.get_width() * channels]
-    # The slice's left column is always one of its three greys; the status
-    # line starts at the first row where it is not.
-    if in_slice is None and tuple(row[:3]) not in counts:
-        in_slice = other
-    for x in range(0, len(row), channels):
-        rgb = tuple(row[x : x + 3])
-        # Under the slice, the slider's handle has white pixels of its own.
-        if in_slice is None and rgb in counts:
+for y in range(top, bottom + 1):
+    for x in range(left, right + 1):
+        rgb = pixel(x, y)
+        if rgb != pixel(left + (x - left) // voxel * voxel, top + (y - top) // voxel * voxel):
+            uneven += 1
+        if rgb in counts:
             counts[rgb] += 1
             if rgb == grey:
-                grey_xs.add(x // channels)
+                grey_xs.add(x)
                 grey_ys.add(y)
         else:
             other += 1
-print(*counts.values(), other, len(grey_xs), len(grey_ys), other if in_slice is None else in_slice)
+unlined = margin = 0
+for y in range(area_height):
+    for x in range(width):
+        if left <= x <= right and top <= y <= bottom:
+            continue
+        if left - 1 <= x <= right + 1 and top - 1 <= y <= bottom + 1:
+            unlined += pixel(x, y) != outline
+        else:
+            margin += pixel(x, y) != (0, 0, 0)
+print(*counts.values(), other, len(grey_xs), len(grey_ys), left, top, right - left + 1, bottom - top + 1,
+      uneven, unlined, margin)
 EOF
 }
 
@@ -195,7 +230,8 @@ expect_hard_edges() {
 }
 
 # Prints the grey shown for the background, the box and the sphere, sampled
-# inside each at the opening window size (16 pixels per voxel).
+# inside each at the opening window size (16 pixels per voxel, with 8 pixels
+# of margin before the slice).
 sample_shapes() {
     sleep 0.5
     scrot --overwrite --window "$window" "$work/shot.png"
@@ -208,7 +244,7 @@ from gi.repository import GdkPixbuf
 pixbuf = GdkPixbuf.Pixbuf.new_from_file(sys.argv[1])
 data, channels, stride = pixbuf.get_pixels(), pixbuf.get_n_channels(), pixbuf.get_rowstride()
 greys = []
-for x, y in ((40, 40), (456, 312), (216, 280)):
+for x, y in ((48, 48), (464, 320), (224, 288)):
     r, g, b = data[y * stride + x * channels : y * stride + x * channels + 3]
     assert r == g == b, f"pixel at {x},{y} is not grey: {r},{g},{b}"
     greys.append(r)
@@ -224,11 +260,34 @@ expect_distinct() {
         { echo "FAIL: shapes are not clearly distinct at $what"; exit 1; }
 }
 
-# The slice must cover everything except the slider and status line under it.
-expect_filled() {
-    local width=$1 other=$2
-    [ "$other" -lt $((width * 60)) ] ||
-        { echo "FAIL: $other pixels of the window are not covered by the slice"; exit 1; }
+# Takes a fresh look at the slice in a window of the given size. Every voxel
+# must be a square of the given number of pixels, which makes the slice 40
+# times that each way, the whole of it inside the image area and in the middle
+# of it, give or take a pixel of rounding. Right around it, wherever it has a
+# margin, there must be a dim grey outline one pixel wide, and nothing but
+# black beyond that.
+expect_fitted() {
+    local width=$1 height=$2 zoom=$3 side=$(($3 * 40)) area_h=$(($2 - strip)) uneven unlined margin
+    read -r black grey white blended box_w box_h slice_x slice_y slice_w slice_h uneven unlined margin \
+        < <(count_greys "$area_h")
+    echo "${width}x${height}: slice ${slice_w}x${slice_h} at $slice_x,$slice_y, box spans ${box_w}x${box_h} pixels, $blended blended, $uneven outside their voxel's block, $unlined missing from its outline, $margin not black beyond that"
+    [ "$unlined" -eq 0 ] ||
+        { echo "FAIL: $unlined pixels right around the slice are not its dim grey outline"; exit 1; }
+    [ "$margin" -eq 0 ] ||
+        { echo "FAIL: $margin pixels of the margins around the slice's outline are not black"; exit 1; }
+    [ "$slice_w" -eq "$side" ] && [ "$slice_h" -eq "$side" ] ||
+        { echo "FAIL: the slice should be ${side}x${side} pixels in a ${width}x${height} window, got ${slice_w}x${slice_h}"; exit 1; }
+    [ $((2 * slice_x + side - width)) -ge -1 ] && [ $((2 * slice_x + side - width)) -le 1 ] &&
+        [ $((2 * slice_y + side - area_h)) -ge -1 ] && [ $((2 * slice_y + side - area_h)) -le 1 ] ||
+        { echo "FAIL: the slice is not centred in a ${width}x${height} window, it is at $slice_x,$slice_y"; exit 1; }
+    expect_hard_edges "$blended"
+    [ "$uneven" -eq 0 ] ||
+        { echo "FAIL: voxels are not all ${zoom}x${zoom} pixels, $uneven pixels lie outside their voxel's block"; exit 1; }
+    # The box section is 7 x 13 voxels and the sphere section 197.
+    [ "$box_w" -eq $((7 * zoom)) ] && [ "$box_h" -eq $((13 * zoom)) ] ||
+        { echo "FAIL: the box should span $((7 * zoom))x$((13 * zoom)) pixels, got ${box_w}x${box_h}"; exit 1; }
+    [ "$grey" -eq $((7 * 13 * zoom * zoom)) ] && [ "$white" -eq $((197 * zoom * zoom)) ] ||
+        { echo "FAIL: the box and the sphere are not fully visible in a ${width}x${height} window"; exit 1; }
 }
 
 resize() {
@@ -236,15 +295,18 @@ resize() {
 }
 
 expect_title 'phantom.raw - slice 21 of 40'
-read -r black grey white other box_w box_h blended < <(count_greys)
-echo "opening slice: $black black, $grey grey (box), $white white (sphere) pixels"
-[ "$black" -gt 100000 ] || { echo "FAIL: slice background is not visible"; exit 1; }
-# The image area opens square at 16 pixels per voxel, so nothing is cropped:
-# the box section is 7 x 13 voxels and the sphere section 197.
-[ "$grey" -eq $((7 * 13 * 256)) ] || { echo "FAIL: the box is not fully visible on the opening slice"; exit 1; }
-[ "$white" -eq $((197 * 256)) ] || { echo "FAIL: the sphere is not fully visible on the opening slice"; exit 1; }
-expect_filled 640 "$other"
-expect_hard_edges "$blended"
+eval "$(xdotool getwindowgeometry --shell "$window" | grep -E '^(WIDTH|HEIGHT)=')"
+open_w=$WIDTH
+open_h=$HEIGHT
+# The window opens with the slice at 16 pixels a voxel and 8 pixels of margin
+# on every side of it, so the outline is all there from the start. The slider
+# and the status line under the image area keep their height at every size.
+strip=$((open_h - 656))
+[ "$open_w" -eq 656 ] && [ "$strip" -gt 0 ] ||
+    { echo "FAIL: the window should open 656 pixels wide and taller than that, it is ${open_w}x${open_h}"; exit 1; }
+expect_fitted "$open_w" "$open_h" 16
+[ "$slice_x $slice_y" = "8 8" ] ||
+    { echo "FAIL: the slice should open with 8 pixels of margin, it is at $slice_x,$slice_y"; exit 1; }
 
 # Without a window manager, keys go to the window under the pointer.
 xdotool mousemove --window "$window" 100 100
@@ -286,30 +348,30 @@ read -r background box sphere < <(sample_shapes)
 [ "$background $box $sphere" = "0 130 255" ] ||
     { echo "FAIL: R did not reset the greys, got $background $box $sphere"; exit 1; }
 
-# Wide window: 22.5 pixels per voxel, set by the width. The slice's top and
-# bottom are cropped, but the box still fits and must keep its 7:13 shape.
+# The whole slice stays inside a window of any shape, centred, at the most
+# whole pixels a voxel that fit; the opening margin is not kept. In a wide
+# window the image area's height decides that. The second width leaves an odd
+# number of pixels to share between the sides.
+wide_zoom=$(((500 - strip) / 40))
 resize 900 500
-read -r black grey white other box_w box_h blended < <(count_greys)
-echo "900x500: box spans ${box_w}x${box_h} pixels, $other pixels outside the slice, $blended blended"
-expect_filled 900 "$other"
-expect_hard_edges "$blended"
-[ "$box_w" -ge 157 ] && [ "$box_w" -le 158 ] && [ "$box_h" -ge 292 ] && [ "$box_h" -le 293 ] ||
-    { echo "FAIL: box should span about 157.5 x 292.5 pixels, got ${box_w}x${box_h}"; exit 1; }
+expect_fitted 900 500 "$wide_zoom"
+resize 901 500
+expect_fitted 901 500 "$wide_zoom"
 
-# Tall window: the height sets the scale and the sides are cropped.
+# In a tall window the width decides: 10 pixels a voxel fill 400 exactly, with
+# margins and outline above and below only, and are still the most that fit
+# in 415. Nothing is cropped at the sides.
 resize 400 700
-read -r black grey white other box_w box_h blended < <(count_greys)
-echo "400x700: box spans ${box_w}x${box_h} pixels, $other pixels outside the slice, $blended blended"
-expect_filled 400 "$other"
-expect_hard_edges "$blended"
-[ "$other" -gt 0 ] || { echo "FAIL: the status line is missing in a narrow window"; exit 1; }
-[ "$box_h" -gt 200 ] || { echo "FAIL: slice does not fill the height of a tall window"; exit 1; }
+expect_fitted 400 700 10
+[ "$slice_x" -eq 0 ] || { echo "FAIL: the slice should span a 400 pixel window, it starts at $slice_x"; exit 1; }
+resize 415 701
+expect_fitted 415 701 10
 
-resize 640 680
+resize "$open_w" "$open_h"
 
 xdotool key Up Up Up Up
 expect_title 'phantom.raw - slice 25 of 40'
-read -r black grey white other box_w box_h blended < <(count_greys)
+read -r black grey white blended box_w box_h slice_x slice_y slice_w slice_h _ < <(count_greys $((open_h - strip)))
 echo "four slices up: $black black, $grey grey (box), $white white (sphere) pixels"
 [ "$grey" -lt 1000 ] || { echo "FAIL: the box should have ended by slice 25"; exit 1; }
 [ "$white" -gt 10000 ] || { echo "FAIL: the sphere should still be visible on slice 25"; exit 1; }

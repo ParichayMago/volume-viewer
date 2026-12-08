@@ -12,6 +12,14 @@
 #define HOLD_DELAY_MS 400
 #define HOLD_INTERVAL_MS 40
 
+/* The line around the slice: enough to tell a black slice edge from the
+ * black margins, and dimmer than anything in the slice worth looking at. */
+#define OUTLINE_GREY (80 / 255.0)
+
+/* The black the window opens with on every side of the slice, in pixels, so
+ * that the whole outline shows from the start. */
+#define OPENING_MARGIN 8
+
 typedef struct {
     Volume *vol;
     char *name;
@@ -116,16 +124,28 @@ static gboolean on_draw(GtkWidget *widget, cairo_t *cr, gpointer data)
 {
     Viewer *viewer = data;
     const Volume *vol = viewer->vol;
-    double width = gtk_widget_get_allocated_width(widget);
-    double height = gtk_widget_get_allocated_height(widget);
-    double slice_w = vol->nx * vol->spacing[0];
-    double slice_h = vol->ny * vol->spacing[1];
-    /* The slice covers the whole area at one scale for both axes; whatever
-     * overflows the window's shape is cropped equally on both sides. */
-    double scale = MAX(width / slice_w, height / slice_h);
+    int width = gtk_widget_get_allocated_width(widget);
+    int height = gtk_widget_get_allocated_height(widget);
+    int shown_w, shown_h, x, y;
 
-    cairo_translate(cr, (width - slice_w * scale) / 2, (height - slice_h * scale) / 2);
-    cairo_scale(cr, scale * vol->spacing[0], scale * vol->spacing[1]);
+    volume_fit_slice(vol, width, height, &shown_w, &shown_h);
+    /* The slice sits in the middle of whatever the area has left over, on
+     * whole pixels: its outer edges are not blended with the margins. */
+    x = (width - shown_w) / 2;
+    y = (height - shown_h) / 2;
+
+    /* The margins are black whatever the desktop's theme. */
+    cairo_set_source_rgb(cr, 0, 0, 0);
+    cairo_paint(cr);
+
+    /* The outline is one pixel wide and lies in the margins, so it covers no
+     * voxel; a side of the slice that has no margin has no line either. */
+    cairo_set_source_rgb(cr, OUTLINE_GREY, OUTLINE_GREY, OUTLINE_GREY);
+    cairo_rectangle(cr, x - 1, y - 1, shown_w + 2, shown_h + 2);
+    cairo_fill(cr);
+
+    cairo_translate(cr, x, y);
+    cairo_scale(cr, (double)shown_w / vol->nx, (double)shown_h / vol->ny);
     cairo_set_source_surface(cr, viewer->slice, 0, 0);
     /* Voxels stay crisp squares instead of being blurred together. */
     cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
@@ -240,7 +260,7 @@ int main(int argc, char **argv)
     GtkWidget *box;
     GtkCssProvider *css;
     int slider_height, status_height;
-    double slice_w, slice_h, zoom;
+    int slice_w, slice_h, margin;
 
     if (!gtk_init_check(&argc, &argv)) {
         g_printerr("volume-viewer: cannot open a display (is DISPLAY or WAYLAND_DISPLAY set?)\n");
@@ -307,15 +327,21 @@ int main(int argc, char **argv)
     show_slice(&viewer, viewer.vol->nz / 2);
     gtk_widget_show_all(box);
 
-    /* Open with the image area in the slice's own shape, so the whole slice
-     * is visible until the user resizes the window. */
+    /* Open with the slice at the size it takes within 640 x 640 and a margin
+     * around it. A slice of very few voxels would grow into that margin, so
+     * it gets the widest margin it leaves alone. */
     gtk_widget_get_preferred_height(viewer.slider, NULL, &slider_height);
     gtk_widget_get_preferred_height(viewer.status, NULL, &status_height);
-    slice_w = viewer.vol->nx * viewer.vol->spacing[0];
-    slice_h = viewer.vol->ny * viewer.vol->spacing[1];
-    zoom = 640.0 / MAX(slice_w, slice_h);
-    gtk_window_set_default_size(GTK_WINDOW(viewer.window), (int)(slice_w * zoom + 0.5),
-                                (int)(slice_h * zoom + 0.5) + slider_height + status_height);
+    volume_fit_slice(viewer.vol, 640, 640, &slice_w, &slice_h);
+    for (margin = OPENING_MARGIN; margin > 0; margin--) {
+        int w, h;
+
+        volume_fit_slice(viewer.vol, slice_w + 2 * margin, slice_h + 2 * margin, &w, &h);
+        if (w == slice_w && h == slice_h)
+            break;
+    }
+    gtk_window_set_default_size(GTK_WINDOW(viewer.window), slice_w + 2 * margin,
+                                slice_h + 2 * margin + slider_height + status_height);
 
     gtk_widget_show_all(viewer.window);
     gtk_main();

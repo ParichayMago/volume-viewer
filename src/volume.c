@@ -198,6 +198,32 @@ void volume_tone_lut(const Volume *vol, int brightness, int contrast, guint8 lut
     }
 }
 
+void volume_fit_slice(const Volume *vol, int width, int height, int *shown_w, int *shown_h)
+{
+    double fine = MIN(vol->spacing[0], vol->spacing[1]);
+    double slice_w = vol->nx * vol->spacing[0];
+    double slice_h = vol->ny * vol->spacing[1];
+    /* Pixels per unit of spacing at which the slice would fit exactly. */
+    double scale = MIN(width / slice_w, height / slice_h);
+
+    /* `zoom` is the pixels across a voxel on its finer axis. Rounding the
+     * coarser axis to whole pixels can save up to half a pixel a voxel, so
+     * the search starts one above the exact fit. */
+    for (int zoom = (int)(scale * fine) + 1; zoom >= 1; zoom--) {
+        int w = vol->nx * (int)(zoom * vol->spacing[0] / fine + 0.5);
+        int h = vol->ny * (int)(zoom * vol->spacing[1] / fine + 0.5);
+
+        if (w <= width && h <= height) {
+            *shown_w = w;
+            *shown_h = h;
+            return;
+        }
+    }
+
+    *shown_w = MAX((int)(slice_w * scale + 0.5), 1);
+    *shown_h = MAX((int)(slice_h * scale + 0.5), 1);
+}
+
 void volume_render_slice(const Volume *vol, int z, const guint8 lut[256], guint32 *pixels, int stride)
 {
     for (int y = 0; y < vol->ny; y++) {
