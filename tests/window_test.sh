@@ -16,9 +16,14 @@ screenshot=$(realpath "${3:-build/screenshot}")
 drag_source=$(realpath "${4:-build/drag_source}")
 cd "$(dirname "$0")/.."
 
-for tool in Xvfb xdotool xset python3; do
+for tool in Xvfb xdotool python3; do
     command -v "$tool" >/dev/null || { echo "FAIL: the window test needs $tool, which is not installed"; exit 1; }
 done
+# xset sets how the display repeats held keys. Without it the check that
+# needs the display to repeat them fast is left out, and the rest is run
+# with the display repeating held keys the way it does.
+skipped=
+command -v xset >/dev/null || skipped="the check of held keys with the display's key repeat turned up"
 
 work=$(mktemp -d)
 xvfb_pid=
@@ -1356,7 +1361,9 @@ point_at axial 100 100
 
 # A held Up or Down keeps stepping until the key comes up. The viewer has to
 # do that itself: this display, like some desktops, repeats no held keys.
-xset r off
+# Where xset is not there to turn that off, the display's repeats arrive as
+# well, and the viewer steps at its own pace all the same.
+[ -n "$skipped" ] || xset r off
 xdotool key Home
 expect_slices 1 21
 hold_key Up 1
@@ -1477,19 +1484,23 @@ read -r background box sphere < <(sample_shapes)
 # Where the display does repeat held keys, its repeats must not add to the
 # viewer's own: at 200 repeats a second they would run through the volume,
 # and through the brightness.
-xset r rate 100 200
-hold_key Left 0.25
-fast=$(brightness_step)
-echo "Left held for a quarter second with fast key repeat: brightness 0 to $fast"
-[ "$fast" -le -1 ] && [ "$fast" -ge -3 ] ||
-    { echo "FAIL: the display's key repeats were stepped as well"; exit 1; }
-xdotool key r
-xdotool key Home
-expect_slices 1 21
-hold_key Up 0.25
-fast=$(slice_number)
-echo "Up held for a quarter second with fast key repeat: slice 1 to $fast"
-[ "$fast" -le 10 ] || { echo "FAIL: the display's key repeats were stepped as well"; exit 1; }
+if [ -z "$skipped" ]; then
+    xset r rate 100 200
+    hold_key Left 0.25
+    fast=$(brightness_step)
+    echo "Left held for a quarter second with fast key repeat: brightness 0 to $fast"
+    [ "$fast" -le -1 ] && [ "$fast" -ge -3 ] ||
+        { echo "FAIL: the display's key repeats were stepped as well"; exit 1; }
+    xdotool key r
+    xdotool key Home
+    expect_slices 1 21
+    hold_key Up 0.25
+    fast=$(slice_number)
+    echo "Up held for a quarter second with fast key repeat: slice 1 to $fast"
+    [ "$fast" -le 10 ] || { echo "FAIL: the display's key repeats were stepped as well"; exit 1; }
+else
+    echo "SKIP: $skipped, as xset is not installed"
+fi
 
 xdotool key q
 for _ in $(seq 30); do
@@ -1897,4 +1908,4 @@ expect_windows 1 "after choosing the last file in the folder a volume was last p
 expect_slices 21 21
 stop_viewer
 
-echo "PASS: window test"
+echo "PASS: window test${skipped:+, without $skipped: xset is not installed}"
