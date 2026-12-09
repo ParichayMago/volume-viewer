@@ -1,10 +1,11 @@
 #!/bin/bash
 # Starts the viewer with no arguments on a private Xvfb display and checks
 # that the window it opens already shows both shapes in an axial and a coronal
-# slice side by side, then drives brightness, contrast, resizing, slice
-# stepping, trackpad scrolling, the slice sliders, clicks and drags in either
-# slice that move the other view and its crosshair, and held slice, brightness
-# and contrast keys.
+# slice and in the 3D view side by side, then drives brightness, contrast,
+# drags that turn the volume in the 3D view and the key that turns it back,
+# resizing, slice stepping, trackpad
+# scrolling, the slice sliders, clicks and drags in either slice that move the
+# other view and its crosshair, and held slice, brightness and contrast keys.
 set -euo pipefail
 
 viewer=$(realpath "${1:-build/volume-viewer}")
@@ -78,20 +79,21 @@ slice_number() {
     xdotool getwindowname "$window" | sed -E "s/.* ${1:-axial} ([0-9]+) of .*/\\1/"
 }
 
-# Each view has half of the window's width, the coronal one on the left with
-# the odd pixel, and a border 3 pixels wide around its image area, slider and
-# caption. Sets pane_x and pane_w to where the given view's image area starts
-# and how wide it is in a window of the given width. The image areas start
-# one border down from the window's top.
+# Each view has a third of the window's width: the coronal view on the left,
+# the axial view in the middle and the 3D view, here `solid`, on the right.
+# Pixels left over go to the views from the left, one each. Each slice view
+# has a border 3 pixels wide around its image area, slider and caption, and
+# the 3D view as much room around its image area and caption. Sets pane_x and
+# pane_w to where the given view's image area starts and how wide it is in a
+# window of the given width. The image areas start one border down from the
+# window's top.
 border=3
 pane_of() {
-    if [ "$1" = coronal ]; then
-        pane_x=$border
-        pane_w=$((($2 + 1) / 2 - 2 * border))
-    else
-        pane_x=$((($2 + 1) / 2 + border))
-        pane_w=$(($2 / 2 - 2 * border))
-    fi
+    local place=0 third=$(($2 / 3)) spare=$(($2 % 3))
+    [ "$1" = axial ] && place=1
+    [ "$1" = solid ] && place=2
+    pane_x=$((place * third + (place < spare ? place : spare) + border))
+    pane_w=$((third + (place < spare ? 1 : 0) - 2 * border))
 }
 
 window_width() {
@@ -390,7 +392,7 @@ expect_fitted() {
         { echo "FAIL: the $view slice should be ${side}x${side} pixels in a ${width}x${height} window, got ${slice_w}x${slice_h}"; exit 1; }
     [ $((2 * slice_x + side - pane_w)) -ge -1 ] && [ $((2 * slice_x + side - pane_w)) -le 1 ] &&
         [ $((2 * slice_y + side - area_h)) -ge -1 ] && [ $((2 * slice_y + side - area_h)) -le 1 ] ||
-        { echo "FAIL: the $view slice is not centred in its half of a ${width}x${height} window, it is at $slice_x,$slice_y"; exit 1; }
+        { echo "FAIL: the $view slice is not centred in its third of a ${width}x${height} window, it is at $slice_x,$slice_y"; exit 1; }
     right_margin=$((pane_w - slice_x - side))
     marks=$((((slice_x < 6 ? slice_x : 6) + (right_margin < 6 ? right_margin : 6)) * zoom))
     [ "$marked" -eq "$marks" ] && [ "$unmarked" -eq 0 ] ||
@@ -463,12 +465,12 @@ expect_border() {
     [ "$(border_shown "$1") $(border_shown "$other")" = "framed plain" ] ||
         { echo "FAIL: the $1 view should have the border and the $other view none, they are $(border_shown "$1") and $(border_shown "$other") $2"; exit 1; }
 }
-# Each view has a square image area when the window opens, 8 pixels larger
-# than its slice on every side, so the outlines are all there from the start,
-# and its border around that. Sets open_w and open_h to the window's size and
-# strip to the height of all that is above and below the image areas: the
-# borders, the sliders, the captions and the status line, which keep their
-# heights at every size.
+# Each slice view has a square image area when the window opens, 8 pixels
+# larger than its slice on every side, so the outlines are all there from the
+# start, and its border around that. The 3D view has a third column as wide.
+# Sets open_w and open_h to the window's size and strip to the height of all
+# that is above and below the image areas: the borders, the sliders, the
+# captions and the status line, which keep their heights at every size.
 expect_opened() {
     local zoom=$1 view
     expect_slices 21 21
@@ -476,8 +478,8 @@ expect_opened() {
     open_w=$WIDTH
     open_h=$HEIGHT
     strip=$((open_h - zoom * 40 - 16))
-    [ "$open_w" -eq $((2 * (zoom * 40 + 16 + 2 * border))) ] && [ "$strip" -gt 0 ] ||
-        { echo "FAIL: the window should open $((2 * (zoom * 40 + 16 + 2 * border))) pixels wide and taller than $((zoom * 40 + 16)), it is ${open_w}x${open_h}"; exit 1; }
+    [ "$open_w" -eq $((3 * (zoom * 40 + 16 + 2 * border))) ] && [ "$strip" -gt 0 ] ||
+        { echo "FAIL: the window should open $((3 * (zoom * 40 + 16 + 2 * border))) pixels wide and taller than $((zoom * 40 + 16)), it is ${open_w}x${open_h}"; exit 1; }
     for view in axial coronal; do
         expect_fitted "$view" "$open_w" "$open_h" "$zoom"
         [ "$slice_x $slice_y" = "8 8" ] ||
@@ -487,16 +489,168 @@ expect_opened() {
     expect_border axial "when the window opens"
 }
 
-# On a screen too small for both slices at 16 pixels a voxel the window opens
-# with them at the most that the screen has room for, here 12, and not wider
-# than the screen.
+# A click also leaves a small crosshair in the other view on the voxel
+# clicked. Prints how many pixels of the given view's slice the crosshair's
+# arms have, and the left, top, width and height of the area they span.
+cross_shown() {
+    count_greys "$1" $((open_h - strip)) | cut -d ' ' -f 17-
+}
+# The given view's slice must have the crosshair around the voxel in the given
+# column and row: four arms of 6 x 2 pixels, in line with the voxel's middle,
+# that begin 2 pixels from the voxel's 16 and so span 32 each way.
+expect_cross() {
+    local want="48 $(($2 * 16 - 8)) $(($3 * 16 - 8)) 32 32" got
+    got=$(cross_shown "$1")
+    [ "$got" = "$want" ] ||
+        { echo "FAIL: the crosshair in the $1 slice is '$got', expected '$want' around column $2, row $3: its pixels, left, top, width and height"; exit 1; }
+}
+expect_no_cross() {
+    local got
+    got=$(cross_shown "$1")
+    [ "$got" = "0 0 0 0 0" ] ||
+        { echo "FAIL: the $1 slice should have no crosshair, it has '$got': its pixels, left, top, width and height"; exit 1; }
+}
+# With the voxel in the slice's first or last column the given view's
+# crosshair has three arms, and nothing of the fourth is in the margin.
+expect_cross_at_edge() {
+    local got
+    got=$(cross_shown "$1" | cut -d ' ' -f 1)
+    [ "$got" -eq 36 ] ||
+        { echo "FAIL: the crosshair at the edge of the $1 slice should have 36 pixels, it has $got"; exit 1; }
+}
+
+# Looks at the 3D view's image area in a screenshot of the window, in image
+# areas of the given height. The volume turns inside a ball in the middle of
+# the area that is 8 pixels short of the area's sides, and the shapes are
+# looked for in there: at neutral brightness and contrast the sphere's pixels
+# are the bright ones, down to 140 at its rim, and the box's are the mid-grey
+# ones, 130 at the most, that have mid-grey on all four sides, which the thin
+# lines along the volume's edges and the blended pixels on the sphere's rim do
+# not. Prints how many pixels the sphere has and where their middle is,
+# counted from the area's corner, the same for the box, then the brightest
+# grey in the ball, then how many pixels outside the ball are not black,
+# leaving out the corner at the bottom left that has the three arms for x, y
+# and z, then how many pixels of the area have a colour, and last a checksum
+# of the whole area.
+solid_seen() {
+    pane_of solid "$(window_width)"
+    sleep 0.5
+    "$screenshot" "$window" "$work/shot.png"
+    python3 - "$work/shot.png" "$pane_x" "$pane_w" "$1" "$border" <<'EOF'
+import hashlib
+import sys
+import gi
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GdkPixbuf
+
+pixbuf = GdkPixbuf.Pixbuf.new_from_file(sys.argv[1])
+data, channels, stride = pixbuf.get_pixels(), pixbuf.get_n_channels(), pixbuf.get_rowstride()
+pane_x, width, height, pane_y = (int(arg) for arg in sys.argv[2:6])
+radius = min(width, height) / 2 - 8
+
+sphere, box = [], []
+brightest = stray = coloured = 0
+area = hashlib.md5()
+# The greys inside the ball, and black for everything else.
+greys = [[0] * width for y in range(height)]
+for y in range(height):
+    start = (y + pane_y) * stride + pane_x * channels
+    row = data[start : start + width * channels]
+    area.update(bytes(row[i] for x in range(width) for i in range(x * channels, x * channels + 3)))
+    for x in range(width):
+        r, g, b = row[x * channels : x * channels + 3]
+        if (r, g, b) == (0, 0, 0):
+            continue
+        coloured += not r == g == b
+        if (x + 0.5 - width / 2) ** 2 + (y + 0.5 - height / 2) ** 2 > (radius + 2) ** 2:
+            stray += not (x < 80 and y >= height - 80)
+        else:
+            greys[y][x] = r
+for y in range(1, height - 1):
+    for x in range(1, width - 1):
+        grey = greys[y][x]
+        brightest = max(brightest, grey)
+        if grey >= 136:
+            sphere.append((x, y))
+        elif grey >= 60 and all(60 <= beside < 136 for beside in
+                                (greys[y][x - 1], greys[y][x + 1], greys[y - 1][x], greys[y + 1][x])):
+            box.append((x, y))
+
+def middle(pixels):
+    return [round(sum(at) / max(len(pixels), 1)) for at in zip(*pixels)] or [0, 0]
+
+print(len(sphere), *middle(sphere), len(box), *middle(box), brightest, stray, coloured, area.hexdigest())
+EOF
+}
+
+# The 3D view must show both shapes whole at neutral brightness and contrast,
+# in a window of the given size, turned so that neither is in front of the
+# other: the sphere, 197 voxels at its widest, and three sides of the box,
+# which are more than the largest of them, 7 x 13 voxels, but for the box's
+# outermost pixels. A voxel is as many pixels as fit the volume's diagonal,
+# 40 voxels each way, into the ball. Nothing of the picture may be outside
+# the ball, and nothing in the view has a colour. Sets sphere_x, sphere_y,
+# box_x and box_y to the middles of the two shapes and solid_sum to the
+# checksum of the view.
+expect_solid() {
+    local what=$1 width=$2 height=$3 area_h=$(($3 - strip)) sphere box brightest stray coloured
+    pane_of solid "$width"
+    read -r sphere sphere_x sphere_y box box_x box_y brightest stray coloured solid_sum < <(solid_seen "$area_h")
+    echo "3D view $what: sphere $sphere pixels around $sphere_x,$sphere_y, box $box pixels around $box_x,$box_y, brightest grey $brightest"
+    python3 - "$pane_w" "$area_h" "$sphere" "$box" <<'EOF' ||
+import sys
+width, height, sphere, box = (int(arg) for arg in sys.argv[1:5])
+voxel = ((min(width, height) - 16) / (40 * 3 ** 0.5)) ** 2
+sys.exit(not (0.9 * 197 * voxel <= sphere <= 1.2 * 197 * voxel and 0.8 * 7 * 13 * voxel <= box <= 2 * 7 * 13 * voxel))
+EOF
+        { echo "FAIL: the 3D view should show the sphere and three sides of the box whole $what, it has $sphere and $box pixels of them"; exit 1; }
+    [ "$stray" -eq 0 ] ||
+        { echo "FAIL: $stray pixels of the 3D view are outside the ball the volume turns in $what"; exit 1; }
+    [ "$coloured" -eq 0 ] ||
+        { echo "FAIL: $coloured pixels of the 3D view have a colour $what"; exit 1; }
+}
+
+# Prints where in the window the middle of the 3D view's image area is, moved
+# by the given distances, at the opening window size.
+solid_point() {
+    pane_of solid "$open_w"
+    echo $((pane_x + pane_w / 2 + $1)) $((border + (open_h - strip) / 2 + $2))
+}
+
+# Drags in the 3D view with the given button, from the given place counted
+# from the middle of its image area by the given distances, in steps of 25
+# pixels or less. The button stays down.
+solid_drag() {
+    local button=$1 x=$2 y=$3 dx=$4 dy=$5 steps step
+    steps=$(((${dx#-} > ${dy#-} ? ${dx#-} : ${dy#-}) / 25 + 1))
+    # shellcheck disable=SC2046
+    xdotool mousemove --window "$window" $(solid_point "$x" "$y") mousedown "$button"
+    for step in $(seq "$steps"); do
+        # shellcheck disable=SC2046
+        xdotool mousemove --window "$window" $(solid_point $((x + dx * step / steps)) $((y + dy * step / steps)))
+        sleep 0.01
+    done
+}
+
+# On a screen too small for the three views at 16 pixels a voxel the window
+# opens with the slices at the most that the screen has room for, here 7, and
+# not wider than the screen.
 start_viewer 1024x768
-expect_opened 12
+expect_opened 7
+expect_solid "on a small screen" "$open_w" "$open_h"
 stop_viewer
 
 # With room for it, the slices open at 16 pixels a voxel.
-start_viewer 1600x1000
+start_viewer 2100x1000
 expect_opened 16
+
+# The 3D view opens with the sphere on the left and the box on the right, as
+# they are in the slices, and level with each other.
+expect_solid "when the window opens" "$open_w" "$open_h"
+opening_sum=$solid_sum
+opening_sphere_x=$sphere_x opening_sphere_y=$sphere_y opening_box_x=$box_x opening_box_y=$box_y
+[ $((box_x - sphere_x)) -ge 100 ] && [ $((box_y - sphere_y)) -ge -30 ] && [ $((box_y - sphere_y)) -le 30 ] ||
+    { echo "FAIL: the 3D view should open with the sphere left of the box, they are around $sphere_x,$sphere_y and $box_x,$box_y"; exit 1; }
 
 # Without a window manager, keys go to the window under the pointer. They
 # step the slices of the view the pointer is over: here the axial one.
@@ -538,6 +692,14 @@ xdotool key --repeat 30 --repeat-delay 10 bracketright
 read -r background box sphere < <(sample_shapes)
 expect_distinct "darkest, most contrast" "$background" "$box" "$sphere"
 
+# The shapes in the 3D view have the slices' brightness and contrast. Where
+# the sphere faces the light it is a little short of the grey it has in the
+# slices, here white dimmed to mid-grey, and far brighter than the box is
+# there.
+read -r _ _ _ _ _ _ solid_brightest _ < <(solid_seen $((open_h - strip)))
+[ "$solid_brightest" -gt $(((sphere + box) / 2)) ] && [ "$solid_brightest" -lt "$sphere" ] ||
+    { echo "FAIL: at the darkest setting the sphere is $sphere and the box $box in the slices, and the sphere up to $solid_brightest in the 3D view"; exit 1; }
+
 # None of that may have moved the slices.
 expect_slices 21 21
 xdotool key r
@@ -546,31 +708,197 @@ for view in axial coronal; do
     [ "$background $box $sphere" = "0 130 255" ] ||
         { echo "FAIL: R did not reset the greys of the $view slice, got $background $box $sphere"; exit 1; }
 done
+expect_solid "after R" "$open_w" "$open_h"
+[ "$solid_sum" = "$opening_sum" ] ||
+    { echo "FAIL: R did not bring the 3D view back to the brightness and contrast it opened with"; exit 1; }
 
-# Both slices stay whole inside their halves of a window of any shape,
+# A drag in the 3D view turns the volume with the pointer, while the button is
+# still down and wherever the pointer goes. A drag as long as the view is
+# wide, 640 pixels, is a sixth of a turn, so 1920 pixels are half a turn: two
+# drags to the left that come to that, the first over both slices, show the
+# volume from behind, the mirror image of the way it opened, with the sphere
+# on the right of the box.
+solid_drag 1 0 0 -500 0
+[ "$(solid_seen $((open_h - strip)) | cut -d ' ' -f 10)" != "$opening_sum" ] ||
+    { echo "FAIL: the 3D view did not turn while the drag was going on"; exit 1; }
+for x in $(seq -525 -25 -1275) -1280; do
+    # shellcheck disable=SC2046
+    xdotool mousemove --window "$window" $(solid_point "$x" 0)
+    sleep 0.01
+done
+xdotool mouseup 1
+solid_drag 1 300 0 -640 0
+xdotool mouseup 1
+expect_solid "after drags of half a turn to the left" "$open_w" "$open_h"
+[ $((sphere_x - box_x)) -ge 100 ] ||
+    { echo "FAIL: half a turn should bring the sphere to the right of the box, they are around $sphere_x,$sphere_y and $box_x,$box_y"; exit 1; }
+mirror=$((sphere_x + opening_sphere_x - box_x - opening_box_x))
+[ "$mirror" -ge -2 ] && [ "$mirror" -le 2 ] &&
+    [ $((sphere_y - opening_sphere_y)) -ge -2 ] && [ $((sphere_y - opening_sphere_y)) -le 2 ] &&
+    [ $((box_y - opening_box_y)) -ge -2 ] && [ $((box_y - opening_box_y)) -le 2 ] ||
+    { echo "FAIL: drags of three times the width of the 3D view should turn the volume half a turn, to the mirror image of $opening_sphere_x,$opening_sphere_y and $opening_box_x,$opening_box_y: the shapes are around $sphere_x,$sphere_y and $box_x,$box_y"; exit 1; }
+turned_sum=$solid_sum
+
+# The drag moved no slice and left no crosshair, though it went over both.
+expect_slices 21 21
+expect_no_cross axial
+expect_no_cross coronal
+
+# The pointer moving with no button down turns nothing, and neither does a
+# click or a drag with another button.
+# shellcheck disable=SC2046
+xdotool mousemove --window "$window" $(solid_point 200 150)
+# shellcheck disable=SC2046
+xdotool mousemove --window "$window" $(solid_point -100 -50) click 1
+solid_drag 3 -100 -50 150 100
+xdotool mouseup 3
+expect_solid "after a click and a drag with the right button" "$open_w" "$open_h"
+[ "$solid_sum" = "$turned_sum" ] ||
+    { echo "FAIL: the 3D view turned without a drag with the left button"; exit 1; }
+
+# A drag down turns the volume about the level axis: a quarter turn, 960
+# pixels in two drags, tips it over without moving either shape sideways, and
+# the same drags back up stand it up again. Each second drag starts where the
+# first did and straight after it, as the second click of a double click does.
+for _ in 1 2; do
+    solid_drag 1 0 -240 0 480
+    xdotool mouseup 1
+done
+turned_sphere_x=$sphere_x turned_sphere_y=$sphere_y turned_box_x=$box_x
+expect_solid "after drags of a quarter turn down" "$open_w" "$open_h"
+[ "$solid_sum" != "$turned_sum" ] && [ $((sphere_x - turned_sphere_x)) -ge -2 ] && [ $((sphere_x - turned_sphere_x)) -le 2 ] &&
+    [ $((box_x - turned_box_x)) -ge -2 ] && [ $((box_x - turned_box_x)) -le 2 ] ||
+    { echo "FAIL: a drag down should tip the volume over and keep the shapes where they are across the view, they are around $sphere_x,$sphere_y and $box_x,$box_y"; exit 1; }
+for _ in 1 2; do
+    solid_drag 1 0 240 0 -480
+    xdotool mouseup 1
+done
+expect_solid "after the same drags back up" "$open_w" "$open_h"
+[ $((sphere_x - turned_sphere_x)) -ge -2 ] && [ $((sphere_x - turned_sphere_x)) -le 2 ] &&
+    [ $((sphere_y - turned_sphere_y)) -ge -2 ] && [ $((sphere_y - turned_sphere_y)) -le 2 ] ||
+    { echo "FAIL: the drags back up should bring the sphere back to $turned_sphere_x,$turned_sphere_y, it is around $sphere_x,$sphere_y"; exit 1; }
+
+# The 3D view has no slices. With the pointer over it the keys go on stepping
+# the slices of the view the pointer was over last, which keeps its border,
+# and the wheel does nothing.
+point_at axial 100 100
+# shellcheck disable=SC2046
+xdotool mousemove --window "$window" $(solid_point 0 0)
+xdotool key Up
+expect_slices 22 21
+expect_border axial "with the pointer over the 3D view"
+xdotool click 4
+sleep 0.3
+expect_slices 22 21
+xdotool key Down
+expect_slices 21 21
+
+# A double click and a triple click leave the volume turned as it is.
+expect_solid "before a double click" "$open_w" "$open_h"
+turned_sum=$solid_sum
+xdotool click --repeat 2 --delay 80 1
+sleep 0.6
+xdotool click --repeat 3 --delay 80 1
+expect_solid "after a double click and a triple click" "$open_w" "$open_h"
+[ "$solid_sum" = "$turned_sum" ] && [ "$solid_sum" != "$opening_sum" ] ||
+    { echo "FAIL: clicks in the 3D view turned the volume, only a drag and T should"; exit 1; }
+expect_slices 21 21
+
+# T puts the volume back the way it was when the window opened, wherever the
+# pointer is: here over the axial slice, which stays on its slice. R is for
+# the brightness and contrast, and leaves the volume turned as it is.
+solid_drag 1 0 0 150 -60
+xdotool mouseup 1
+expect_solid "after a short drag" "$open_w" "$open_h"
+dragged_sum=$solid_sum
+[ "$dragged_sum" != "$opening_sum" ] ||
+    { echo "FAIL: a short drag did not turn the 3D view"; exit 1; }
+point_at axial 100 100
+xdotool key r
+expect_solid "after R" "$open_w" "$open_h"
+[ "$solid_sum" = "$dragged_sum" ] ||
+    { echo "FAIL: R turned the 3D view, it should only reset the brightness and contrast"; exit 1; }
+xdotool key t
+expect_solid "after T" "$open_w" "$open_h"
+[ "$solid_sum" = "$opening_sum" ] ||
+    { echo "FAIL: T did not turn the 3D view back to the way it opened"; exit 1; }
+expect_slices 21 21
+
+# T with Shift down is the same key, with the pointer over the 3D view as
+# well, and leaves the brightness as it is: the view is back to the way it
+# opened only once R has reset that too.
+solid_drag 1 0 0 -90 120
+xdotool mouseup 1
+xdotool key Right Right Right
+xdotool key shift+t
+read -r background box sphere < <(sample_shapes)
+[ "$box" -gt 140 ] ||
+    { echo "FAIL: T reset the brightness, the box is $box in the axial slice after Right three times and T"; exit 1; }
+[ "$(solid_seen $((open_h - strip)) | cut -d ' ' -f 10)" != "$opening_sum" ] ||
+    { echo "FAIL: the 3D view should be brighter than it opened after Right three times and T"; exit 1; }
+xdotool key r
+expect_solid "after Shift+T and R" "$open_w" "$open_h"
+[ "$solid_sum" = "$opening_sum" ] ||
+    { echo "FAIL: Shift+T did not turn the 3D view back to the way it opened"; exit 1; }
+
+# T pressed in the middle of a drag turns the volume back, and the drag goes
+# on from there: as far again as a drag from the start, it leaves the shapes
+# where that did.
+solid_drag 1 0 0 120 40
+xdotool mouseup 1
+expect_solid "after a drag of 120 across and 40 down" "$open_w" "$open_h"
+dragged="$sphere_x $sphere_y $box_x $box_y"
+xdotool key t
+solid_drag 1 0 0 -200 -150
+xdotool key t
+for step in 1 2 3 4 5; do
+    # shellcheck disable=SC2046
+    xdotool mousemove --window "$window" $(solid_point $((-200 + 24 * step)) $((-150 + 8 * step)))
+    sleep 0.01
+done
+xdotool mouseup 1
+expect_solid "after T in the middle of a drag, then 120 across and 40 down" "$open_w" "$open_h"
+read -r dragged_sphere_x dragged_sphere_y dragged_box_x dragged_box_y <<<"$dragged"
+[ $((sphere_x - dragged_sphere_x)) -ge -2 ] && [ $((sphere_x - dragged_sphere_x)) -le 2 ] &&
+    [ $((sphere_y - dragged_sphere_y)) -ge -2 ] && [ $((sphere_y - dragged_sphere_y)) -le 2 ] &&
+    [ $((box_x - dragged_box_x)) -ge -2 ] && [ $((box_x - dragged_box_x)) -le 2 ] &&
+    [ $((box_y - dragged_box_y)) -ge -2 ] && [ $((box_y - dragged_box_y)) -le 2 ] ||
+    { echo "FAIL: T in the middle of a drag should turn the volume back and let the drag go on from there: the shapes should be around $dragged, they are around $sphere_x $sphere_y $box_x $box_y"; exit 1; }
+xdotool key t
+expect_slices 21 21
+point_at axial 100 100
+
+# Both slices stay whole inside their thirds of a window of any shape,
 # centred, at the most whole pixels a voxel that fit; the opening margin is
 # not kept. In a wide window the image areas' height decides that. The second
-# width leaves the views image areas of different widths.
+# width leaves the views image areas of different widths. The 3D view stays
+# whole inside its third as well, as large as its image area lets the volume
+# turn in.
 wide_zoom=$(((500 - strip) / 40))
-resize 1300 500
-expect_both_fitted 1300 500 "$wide_zoom"
-resize 1301 500
-expect_both_fitted 1301 500 "$wide_zoom"
+resize 1950 500
+expect_both_fitted 1950 500 "$wide_zoom"
+expect_solid "in a wide window" 1950 500
+resize 1951 500
+expect_both_fitted 1951 500 "$wide_zoom"
 
-# In a tall window the width decides: 10 pixels a voxel fill each half of 812
-# less its border exactly, with margins and outline above and below only and
-# no room for marks, and are still the most that fit in 415. Nothing is
+# In a tall window the width decides: 10 pixels a voxel fill each third of
+# 1218 less its border exactly, with margins and outline above and below only
+# and no room for marks, and are still the most that fit in 415. Nothing is
 # cropped at the sides.
-resize 812 700
+resize 1218 700
 for view in axial coronal; do
-    expect_fitted "$view" 812 700 10
+    expect_fitted "$view" 1218 700 10
     [ "$slice_x" -eq 0 ] ||
-        { echo "FAIL: the $view slice should span its half of an 812 pixel window within the border, it starts at $slice_x"; exit 1; }
+        { echo "FAIL: the $view slice should span its third of a 1218 pixel window within the border, it starts at $slice_x"; exit 1; }
 done
-resize 843 701
-expect_both_fitted 843 701 10
+expect_solid "in a tall window" 1218 700
+resize 1264 701
+expect_both_fitted 1264 701 10
 
 resize "$open_w" "$open_h"
+expect_solid "back at the opening size" "$open_w" "$open_h"
+[ "$solid_sum" = "$opening_sum" ] ||
+    { echo "FAIL: the 3D view is not the same again at the size the window opened with"; exit 1; }
 
 xdotool key Up Up Up Up
 expect_slices 25 21
@@ -648,6 +976,10 @@ xdotool mousedown 1
 xdotool mousemove --window "$window" "$(slider_x 60)" "$slider_y"
 xdotool mousemove --window "$window" "$(slider_x 75)" "$slider_y"
 expect_slice_near "the handle dragged three quarters along" 30
+# Past the right end the pointer is over the 3D view. GTK moves a dragged
+# slider one movement late once the pointer is off it, which the many small
+# movements of a real pointer hide; hence the two here.
+xdotool mousemove --window "$window" "$((slider_right + 30))" "$slider_y"
 xdotool mousemove --window "$window" "$((slider_right + 60))" "$slider_y"
 expect_slices 40 21
 xdotool mouseup 1
@@ -655,9 +987,7 @@ expect_handle "the slider after a drag to its right end" 98
 xdotool mousemove --window "$window" "$(slider_x 98)" "$slider_y"
 xdotool mousedown 1
 xdotool mousemove --window "$window" "$(slider_x 40)" "$slider_y"
-# Past the left end the pointer is over the coronal view. GTK moves a dragged
-# slider one movement late once the pointer is off it, which the many small
-# movements of a real pointer hide; hence the two here.
+# Past the left end the pointer is over the coronal view, and the same goes.
 xdotool mousemove --window "$window" "$((slider_left - 30))" "$slider_y"
 xdotool mousemove --window "$window" "$((slider_left - 60))" "$slider_y"
 expect_slices 1 21
@@ -805,36 +1135,6 @@ expect_shapes() {
     echo "$view slice $(slice_number "$view"): box $grey voxels, sphere $white voxels, $marked pixels of marks"
     [ "$got" = "$want" ] ||
         { echo "FAIL: the $view slice has '$got', expected '$want': voxels of the box and of the sphere, pixels of marks, of marks missing, of outline missing and of margin not black"; exit 1; }
-}
-
-# A click also leaves a small crosshair in the other view on the voxel
-# clicked. Prints how many pixels of the given view's slice the crosshair's
-# arms have, and the left, top, width and height of the area they span.
-cross_shown() {
-    count_greys "$1" $((open_h - strip)) | cut -d ' ' -f 17-
-}
-# The given view's slice must have the crosshair around the voxel in the given
-# column and row: four arms of 6 x 2 pixels, in line with the voxel's middle,
-# that begin 2 pixels from the voxel's 16 and so span 32 each way.
-expect_cross() {
-    local want="48 $(($2 * 16 - 8)) $(($3 * 16 - 8)) 32 32" got
-    got=$(cross_shown "$1")
-    [ "$got" = "$want" ] ||
-        { echo "FAIL: the crosshair in the $1 slice is '$got', expected '$want' around column $2, row $3: its pixels, left, top, width and height"; exit 1; }
-}
-expect_no_cross() {
-    local got
-    got=$(cross_shown "$1")
-    [ "$got" = "0 0 0 0 0" ] ||
-        { echo "FAIL: the $1 slice should have no crosshair, it has '$got': its pixels, left, top, width and height"; exit 1; }
-}
-# With the voxel in the slice's first or last column the given view's
-# crosshair has three arms, and nothing of the fourth is in the margin.
-expect_cross_at_edge() {
-    local got
-    got=$(cross_shown "$1" | cut -d ' ' -f 1)
-    [ "$got" -eq 36 ] ||
-        { echo "FAIL: the crosshair at the edge of the $1 slice should have 36 pixels, it has $got"; exit 1; }
 }
 
 # The box starts at row 13 of the axial slice, which is coronal slice 14. The
@@ -1091,7 +1391,7 @@ xdotool key Home
 expect_slices 1 21
 xdotool keydown Up
 sleep 0.6
-xdotool mousemove 1500 990
+xdotool mousemove 2050 990
 sleep 0.2
 expect_stopped "after the window lost the keyboard"
 xdotool keyup Up

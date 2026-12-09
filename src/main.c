@@ -1,8 +1,10 @@
 #include <gtk/gtk.h>
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "scroll.h"
+#include "solid.h"
 #include "volume.h"
 
 #define DEFAULT_VOLUME "fixtures/phantom.raw"
@@ -41,10 +43,39 @@
 #define PANE_BORDER 3
 #define ACTIVE_COLOUR { 0.21, 0.52, 0.89, 1.0 }
 
+/* The 3D view shows the volume as large as lets it turn every way inside its
+ * image area with SOLID_MARGIN pixels to spare. Lines mark the edges of the
+ * volume: those round its outline in the slices' outline grey, and those
+ * that meet at its far corner, behind the shapes, in FAR_EDGE_GREY. */
+#define SOLID_MARGIN 8
+#define FAR_EDGE_GREY (48 / 255.0)
+
+/* Three arms in a corner of the 3D view point the way x, y and z run in the
+ * volume as it is turned. They are AXIS_ARM pixels long and have their
+ * letters at the ends. */
+#define AXIS_ARM 22
+#define AXIS_GREY (150 / 255.0)
+#define AXIS_FONT_SIZE 11
+
+/* A drag across the whole width of the 3D view turns the volume this many
+ * degrees. Its near side then moves about half as far as the pointer does,
+ * which lets a small movement of the hand make a small turn. */
+#define DRAG_TURN 60.0
+
+/* A picture of the volume that takes longer to draw than HURRY_MS is drawn
+ * with fewer pixels while a drag is turning it, and drawn whole again once
+ * the pointer has been still for SETTLE_MS or the button has come up. */
+#define HURRY_MS 25
+#define SETTLE_MS 150
+#define COARSEST 4
+
+/* The slices' two columns of the window, and the 3D view's. */
+#define COLUMNS (VIEW_COUNT + 1)
+
 /* The window opens with each slice at the size it takes within OPENING_SLICE
- * pixels each way, or within the room the screen has for the two side by
- * side, and with OPENING_MARGIN pixels of black on every side of each, so
- * that the whole outline shows from the start. */
+ * pixels each way, or within the room the screen has for the three columns
+ * side by side, and with OPENING_MARGIN pixels of black on every side of
+ * each, so that the whole outline shows from the start. */
 #define OPENING_SLICE 640
 #define OPENING_MARGIN 8
 /* What the desktop's title bar and window borders are taken to need of the
@@ -57,7 +88,7 @@ typedef enum { STEP_SLICE, STEP_BRIGHTNESS, STEP_CONTRAST } StepTarget;
 
 typedef struct Viewer Viewer;
 
-/* One of the two views: the slice it shows and the widgets it has. */
+/* One of the two slice views: the slice it shows and the widgets it has. */
 typedef struct {
     Viewer *viewer;
     View view;
@@ -75,12 +106,32 @@ typedef struct {
     GtkWidget *frame; /* holds the others, with the border around them */
 } Pane;
 
+/* What a picture of the volume in the 3D view shows. */
+typedef struct {
+    Turn turn;
+    int brightness, contrast;
+    int size;   /* pixels across and down */
+    int coarse; /* how many times larger it is to be drawn */
+} Picture;
+
 struct Viewer {
     Volume *vol;
     char *name;
     Pane panes[VIEW_COUNT];
     Pane *active; /* the pane the pointer was over last; the keys step its slices */
     int brightness, contrast;
+    /* The 3D view: the way the volume is turned, and the last picture drawn
+     * of it, which is kept for as long as it is what the view has to show. */
+    Solid *solid;
+    Turn turn;
+    gboolean turning;      /* the button went down on the 3D view and is still down */
+    double turn_x, turn_y; /* where the pointer was when the volume last followed it */
+    gboolean hurried;      /* a drag is turning the volume right now */
+    guint settle_timer;
+    double picture_ms; /* how long the last whole picture took to draw */
+    cairo_surface_t *picture;
+    Picture shown;
+    GtkWidget *solid_canvas;
     guint held_key; /* hardware keycode; meaningful while held_step is not 0 */
     StepTarget held_target;
     Pane *held_pane; /* the pane a held slice key steps */
@@ -139,6 +190,8 @@ static void refresh(Viewer *viewer)
         gtk_range_set_value(GTK_RANGE(pane->slider), pane->index + 1);
         gtk_widget_queue_draw(pane->canvas);
     }
+    /* The shapes in the 3D view have the slices' brightness and contrast. */
+    gtk_widget_queue_draw(viewer->solid_canvas);
     update_captions(viewer);
 
     for (int place = 0; place < VIEW_COUNT; place++) {
@@ -437,6 +490,259 @@ static gboolean on_button_release(GtkWidget *widget, GdkEventButton *event, gpoi
     return TRUE;
 }
 
+/* Finds where in its image area the volume's picture is drawn: a square in
+ * the middle, as wide as the ball the volume turns in. Returns FALSE where
+ * the image area has no room for one. */
+static gboolean solid_area(const Viewer *viewer, GdkRectangle *area)
+{
+    int width = gtk_widget_get_allocated_width(viewer->solid_canvas);
+    int height = gtk_widget_get_allocated_height(viewer->solid_canvas);
+
+    area->width = area->height = MIN(width, height) - 2 * SOLID_MARGIN;
+    area->x = (width - area->width) / 2;
+    area->y = (height - area->height) / 2;
+    return area->width > 0;
+}
+
+/* Brings the picture of the volume up to date with the way it is turned and
+ * with the brightness and contrast, for an area `size` screen pixels across. */
+static void update_picture(Viewer *viewer, int size)
+{
+    /* A picture that takes long is drawn with a fraction of the pixels
+     * while the volume has to keep up with the pointer. */
+    int coarse = viewer->hurried ? (int)ceil(sqrt(viewer->picture_ms / HURRY_MS)) : 1;
+    Picture wanted = { viewer->turn, viewer->brightness, viewer->contrast, 0, CLAMP(coarse, 1, COARSEST) };
+    guint8 lut[256];
+    gint64 began;
+
+    wanted.size = MAX(size / wanted.coarse, 1);
+    if (viewer->picture != NULL && memcmp(&wanted, &viewer->shown, sizeof wanted) == 0)
+        return;
+
+    if (viewer->picture == NULL || wanted.size != viewer->shown.size) {
+        if (viewer->picture != NULL)
+            cairo_surface_destroy(viewer->picture);
+        viewer->picture = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, wanted.size, wanted.size);
+    }
+    volume_tone_lut(viewer->vol, viewer->brightness, viewer->contrast, lut);
+    cairo_surface_flush(viewer->picture);
+    began = g_get_monotonic_time();
+    solid_render(viewer->solid, &viewer->turn, lut, wanted.size / solid_diameter(viewer->vol), wanted.coarse == 1,
+                 (guint32 *)cairo_image_surface_get_data(viewer->picture),
+                 cairo_image_surface_get_stride(viewer->picture), wanted.size, wanted.size);
+    if (wanted.coarse == 1)
+        viewer->picture_ms = (g_get_monotonic_time() - began) / 1000.0;
+    cairo_surface_mark_dirty(viewer->picture);
+    viewer->shown = wanted;
+}
+
+/* Draws the edges of the volume that are in front of the shapes or behind
+ * them, as `behind` says. The three edges that meet at the corner nearest
+ * the viewer would cross in front of the shapes, and are never drawn: the
+ * volume is seen as a box with its near sides off. */
+static void draw_edges(cairo_t *cr, const Viewer *viewer, const GdkRectangle *area, gboolean behind)
+{
+    const Volume *vol = viewer->vol;
+    const int voxels[3] = { vol->nx, vol->ny, vol->nz };
+    const double scale = area->width / solid_diameter(vol);
+
+    for (int axis = 0; axis < 3; axis++) {
+        const int b = (axis + 1) % 3, c = (axis + 2) % 3;
+
+        /* The edges along `axis` are where a side across `b` meets one
+         * across `c`. A side faces the viewer when the way out of it does. */
+        for (int corner = 0; corner < 4; corner++) {
+            const int far_b = corner & 1, far_c = corner >> 1;
+            const gboolean b_faces = (far_b ? viewer->turn.out[b] : -viewer->turn.out[b]) > 0;
+            const gboolean c_faces = (far_c ? viewer->turn.out[c] : -viewer->turn.out[c]) > 0;
+            double end[3] = { 0, 0, 0 }, x, y, depth;
+
+            if ((b_faces && c_faces) || (!b_faces && !c_faces) != behind)
+                continue;
+            end[b] = far_b ? voxels[b] : 0;
+            end[c] = far_c ? voxels[c] : 0;
+            turn_project(&viewer->turn, vol, end, &x, &y, &depth);
+            cairo_move_to(cr, area->x + area->width / 2.0 + x * scale, area->y + area->height / 2.0 + y * scale);
+            end[axis] = voxels[axis];
+            turn_project(&viewer->turn, vol, end, &x, &y, &depth);
+            cairo_line_to(cr, area->x + area->width / 2.0 + x * scale, area->y + area->height / 2.0 + y * scale);
+        }
+    }
+    cairo_stroke(cr);
+}
+
+/* Draws the three arms that point along x, y and z, in the bottom left
+ * corner of an image area of the given height. */
+static void draw_axes(cairo_t *cr, const Viewer *viewer, int height)
+{
+    static const char *const letters[3] = { "x", "y", "z" };
+    const Turn *turn = &viewer->turn;
+    const double x = SOLID_MARGIN + AXIS_ARM + AXIS_FONT_SIZE, y = height - x;
+    int order[3] = { 0, 1, 2 };
+
+    /* The arm that points furthest away first, so that the nearer ones lie
+     * over it. */
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 2 - i; j++)
+            if (turn->out[order[j]] > turn->out[order[j + 1]]) {
+                int later = order[j];
+
+                order[j] = order[j + 1];
+                order[j + 1] = later;
+            }
+
+    cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, AXIS_FONT_SIZE);
+    for (int i = 0; i < 3; i++) {
+        const int axis = order[i];
+        const double across = turn->right[axis], down = -turn->up[axis];
+        cairo_text_extents_t extents;
+
+        cairo_move_to(cr, x, y);
+        cairo_line_to(cr, x + across * AXIS_ARM, y + down * AXIS_ARM);
+        cairo_stroke(cr);
+        /* The letter's middle is a little past the arm's end. */
+        cairo_text_extents(cr, letters[axis], &extents);
+        cairo_move_to(cr, x + across * (AXIS_ARM + AXIS_FONT_SIZE * 0.7) - extents.x_bearing - extents.width / 2,
+                      y + down * (AXIS_ARM + AXIS_FONT_SIZE * 0.7) - extents.y_bearing - extents.height / 2);
+        cairo_show_text(cr, letters[axis]);
+    }
+}
+
+static gboolean on_draw_solid(GtkWidget *widget, cairo_t *cr, gpointer data)
+{
+    Viewer *viewer = data;
+    GdkRectangle area;
+
+    cairo_set_source_rgb(cr, 0, 0, 0);
+    cairo_paint(cr);
+    if (!solid_area(viewer, &area))
+        return TRUE;
+
+    cairo_set_line_width(cr, 1);
+    cairo_set_source_rgb(cr, FAR_EDGE_GREY, FAR_EDGE_GREY, FAR_EDGE_GREY);
+    draw_edges(cr, viewer, &area, TRUE);
+
+    /* The picture has a pixel for every pixel of the screen, which on some
+     * displays is several to a pixel of the window. */
+    update_picture(viewer, area.width * gtk_widget_get_scale_factor(widget));
+    cairo_save(cr);
+    cairo_translate(cr, area.x, area.y);
+    cairo_scale(cr, (double)area.width / viewer->shown.size, (double)area.height / viewer->shown.size);
+    cairo_set_source_surface(cr, viewer->picture, 0, 0);
+    /* A coarse picture is drawn larger without its pixels showing. */
+    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+    cairo_paint(cr);
+    cairo_restore(cr);
+
+    cairo_set_source_rgb(cr, OUTLINE_GREY, OUTLINE_GREY, OUTLINE_GREY);
+    draw_edges(cr, viewer, &area, FALSE);
+    cairo_set_source_rgb(cr, AXIS_GREY, AXIS_GREY, AXIS_GREY);
+    draw_axes(cr, viewer, gtk_widget_get_allocated_height(widget));
+    return TRUE;
+}
+
+/* The volume has stopped following the pointer, and can be drawn whole. */
+static void settle(Viewer *viewer)
+{
+    if (viewer->settle_timer != 0) {
+        g_source_remove(viewer->settle_timer);
+        viewer->settle_timer = 0;
+    }
+    viewer->hurried = FALSE;
+    gtk_widget_queue_draw(viewer->solid_canvas);
+}
+
+static gboolean on_settle_timer(gpointer data)
+{
+    Viewer *viewer = data;
+
+    viewer->settle_timer = 0;
+    settle(viewer);
+    return G_SOURCE_REMOVE;
+}
+
+/* Puts the volume back the way it was turned when the window opened. A drag
+ * that is still going on turns it on from there. */
+static void turn_back(Viewer *viewer)
+{
+    turn_reset(&viewer->turn);
+    settle(viewer);
+}
+
+/* Shows the hand that the pointer is over the 3D view, open or closed. */
+static void set_solid_cursor(Viewer *viewer, const char *name)
+{
+    GdkWindow *window = gtk_widget_get_window(viewer->solid_canvas);
+    GdkCursor *cursor;
+
+    if (window == NULL)
+        return;
+    /* Not every cursor theme has the hands; the pointer then stays as it
+     * is. */
+    cursor = gdk_cursor_new_from_name(gdk_window_get_display(window), name);
+    gdk_window_set_cursor(window, cursor);
+    g_clear_object(&cursor);
+}
+
+static void on_solid_realized(GtkWidget *widget, gpointer data)
+{
+    set_solid_cursor(data, "grab");
+}
+
+static gboolean on_solid_button_press(GtkWidget *widget, GdkEventButton *event, gpointer data)
+{
+    Viewer *viewer = data;
+
+    if (event->button != GDK_BUTTON_PRIMARY)
+        return FALSE;
+    /* A double click sends its second press again as an event of its own,
+     * which does nothing: only T turns the volume back. */
+    if (event->type == GDK_BUTTON_PRESS) {
+        viewer->turning = TRUE;
+        viewer->turn_x = event->x;
+        viewer->turn_y = event->y;
+        set_solid_cursor(viewer, "grabbing");
+    }
+    return TRUE;
+}
+
+/* With the button down the volume turns with the pointer, wherever the
+ * pointer goes, by DRAG_TURN degrees for every width of the view that the
+ * pointer moves. */
+static gboolean on_solid_motion(GtkWidget *widget, GdkEventMotion *event, gpointer data)
+{
+    Viewer *viewer = data;
+    GdkRectangle area;
+    double per_pixel;
+
+    if (!viewer->turning || !(event->state & GDK_BUTTON1_MASK) || !solid_area(viewer, &area))
+        return TRUE;
+    per_pixel = DRAG_TURN * G_PI / 180.0 / area.width;
+    turn_drag(&viewer->turn, (event->x - viewer->turn_x) * per_pixel, (event->y - viewer->turn_y) * per_pixel);
+    viewer->turn_x = event->x;
+    viewer->turn_y = event->y;
+
+    viewer->hurried = TRUE;
+    if (viewer->settle_timer != 0)
+        g_source_remove(viewer->settle_timer);
+    viewer->settle_timer = g_timeout_add(SETTLE_MS, on_settle_timer, viewer);
+    gtk_widget_queue_draw(widget);
+    return TRUE;
+}
+
+static gboolean on_solid_button_release(GtkWidget *widget, GdkEventButton *event, gpointer data)
+{
+    Viewer *viewer = data;
+
+    if (event->button == GDK_BUTTON_PRIMARY && viewer->turning) {
+        viewer->turning = FALSE;
+        set_solid_cursor(viewer, "grab");
+        settle(viewer);
+    }
+    return TRUE;
+}
+
 /* The pointer has come over a view's image, slider or caption. */
 static gboolean on_enter(GtkWidget *widget, GdkEventCrossing *event, gpointer data)
 {
@@ -491,6 +797,12 @@ static gboolean on_key(GtkWidget *widget, GdkEventKey *event, gpointer data)
         viewer->brightness = viewer->contrast = 0;
         refresh(viewer);
         return TRUE;
+    /* R leaves the 3D view turned as it is, and T leaves the brightness and
+     * contrast: either is lost by mistake otherwise. */
+    case GDK_KEY_t:
+    case GDK_KEY_T:
+        turn_back(viewer);
+        return TRUE;
     case GDK_KEY_Up:
     case GDK_KEY_Page_Up:
         press_step_key(viewer, event, STEP_SLICE, 1);
@@ -533,7 +845,13 @@ static gboolean on_focus_out(GtkWidget *widget, GdkEventFocus *event, gpointer d
 
 static void on_destroy(GtkWidget *widget, gpointer data)
 {
-    release_held_key(data);
+    Viewer *viewer = data;
+
+    release_held_key(viewer);
+    if (viewer->settle_timer != 0) {
+        g_source_remove(viewer->settle_timer);
+        viewer->settle_timer = 0;
+    }
     gtk_main_quit();
 }
 
@@ -573,12 +891,14 @@ static char *default_volume_path(void)
     return g_strdup(DEFAULT_VOLUME);
 }
 
-/* Makes one view's column of the window: its image area, with its slider
- * and its caption under it and the border around them. */
-static GtkWidget *build_pane(Viewer *viewer, View view, GtkCssProvider *slider_css)
+/* Makes one slice view's column of the window: its image area, with its
+ * slider and its caption under it and the border around them. `strips` keeps
+ * what is under the image areas of all the columns the same height. */
+static GtkWidget *build_pane(Viewer *viewer, View view, GtkCssProvider *slider_css, GtkSizeGroup *strips)
 {
     Pane *pane = &viewer->panes[view];
     GtkWidget *column = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    GtkWidget *strip = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     int slices = volume_view_slices(viewer->vol, view);
     int columns, rows;
 
@@ -610,6 +930,8 @@ static GtkWidget *build_pane(Viewer *viewer, View view, GtkCssProvider *slider_c
     g_signal_connect(pane->canvas, "motion-notify-event", G_CALLBACK(on_motion), pane);
     g_signal_connect(pane->canvas, "button-release-event", G_CALLBACK(on_button_release), pane);
     gtk_box_pack_start(GTK_BOX(column), pane->canvas, TRUE, TRUE, 0);
+    gtk_size_group_add_widget(strips, strip);
+    gtk_box_pack_start(GTK_BOX(column), strip, FALSE, FALSE, 0);
 
     pane->slider = gtk_scale_new(GTK_ORIENTATION_HORIZONTAL, gtk_adjustment_new(1, 1, slices, 1, 1, 0));
     gtk_scale_set_draw_value(GTK_SCALE(pane->slider), FALSE);
@@ -623,14 +945,43 @@ static GtkWidget *build_pane(Viewer *viewer, View view, GtkCssProvider *slider_c
     /* Scrolling over the slider counts notches the same way as over the
      * image, where the slider itself would move by fractions of a slice. */
     g_signal_connect(pane->slider, "scroll-event", G_CALLBACK(on_scroll), pane);
-    gtk_box_pack_start(GTK_BOX(column), pane->slider, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(strip), pane->slider, FALSE, FALSE, 0);
 
     pane->caption = gtk_label_new(NULL);
     /* Otherwise the captions set the window's minimum width. */
     gtk_label_set_ellipsize(GTK_LABEL(pane->caption), PANGO_ELLIPSIZE_END);
-    gtk_box_pack_start(GTK_BOX(column), pane->caption, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(strip), pane->caption, FALSE, FALSE, 0);
 
     return pane->frame;
+}
+
+/* Makes the 3D view's column of the window: its image area with its caption
+ * under it, and as much room around them as the slice views' borders take. */
+static GtkWidget *build_solid(Viewer *viewer, GtkSizeGroup *strips)
+{
+    GtkWidget *column = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    GtkWidget *caption = gtk_label_new("3D (drag to turn, T to reset)");
+
+    viewer->solid = solid_new(viewer->vol);
+    turn_reset(&viewer->turn);
+    g_object_set(column, "margin", PANE_BORDER, NULL);
+
+    viewer->solid_canvas = gtk_drawing_area_new();
+    gtk_widget_set_name(viewer->solid_canvas, "solid");
+    gtk_widget_add_events(viewer->solid_canvas,
+                          GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_BUTTON1_MOTION_MASK);
+    g_signal_connect(viewer->solid_canvas, "draw", G_CALLBACK(on_draw_solid), viewer);
+    g_signal_connect(viewer->solid_canvas, "realize", G_CALLBACK(on_solid_realized), viewer);
+    g_signal_connect(viewer->solid_canvas, "button-press-event", G_CALLBACK(on_solid_button_press), viewer);
+    g_signal_connect(viewer->solid_canvas, "motion-notify-event", G_CALLBACK(on_solid_motion), viewer);
+    g_signal_connect(viewer->solid_canvas, "button-release-event", G_CALLBACK(on_solid_button_release), viewer);
+    gtk_box_pack_start(GTK_BOX(column), viewer->solid_canvas, TRUE, TRUE, 0);
+
+    /* Otherwise the caption sets the window's minimum width. */
+    gtk_label_set_ellipsize(GTK_LABEL(caption), PANGO_ELLIPSIZE_END);
+    gtk_size_group_add_widget(strips, caption);
+    gtk_box_pack_start(GTK_BOX(column), caption, FALSE, FALSE, 0);
+    return column;
 }
 
 /* Gives the size of the screen less its panels and docks, or no limit where
@@ -659,6 +1010,7 @@ int main(int argc, char **argv)
     g_autoptr(GError) error = NULL;
     GtkWidget *box, *columns;
     GtkCssProvider *css;
+    GtkSizeGroup *strips;
     int room_w, room_h, strip_height = 0, height;
     int shown[3], slice_w, slice_h, margin;
 
@@ -692,7 +1044,7 @@ int main(int argc, char **argv)
     box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(GTK_CONTAINER(viewer.window), box);
 
-    /* The two views share the window's width evenly. */
+    /* The two slice views and the 3D view share the window's width evenly. */
     columns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_box_set_homogeneous(GTK_BOX(columns), TRUE);
     gtk_box_pack_start(GTK_BOX(box), columns, TRUE, TRUE, 0);
@@ -700,8 +1052,11 @@ int main(int argc, char **argv)
     /* Themes pad a slider to about three times the height of its handle. */
     css = gtk_css_provider_new();
     gtk_css_provider_load_from_data(css, "scale { padding-top: 6px; padding-bottom: 6px; }", -1, NULL);
+    strips = gtk_size_group_new(GTK_SIZE_GROUP_VERTICAL);
     for (int place = 0; place < VIEW_COUNT; place++)
-        gtk_box_pack_start(GTK_BOX(columns), build_pane(&viewer, view_order[place], css), TRUE, TRUE, 0);
+        gtk_box_pack_start(GTK_BOX(columns), build_pane(&viewer, view_order[place], css, strips), TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(columns), build_solid(&viewer, strips), TRUE, TRUE, 0);
+    g_object_unref(strips);
     g_object_unref(css);
     viewer.active = &viewer.panes[VIEW_AXIAL];
 
@@ -724,7 +1079,7 @@ int main(int argc, char **argv)
     strip_height += height;
 
     screen_room(viewer.window, &room_w, &room_h);
-    slice_w = MIN(OPENING_SLICE, (room_w - FRAME_WIDTH) / 2 - 2 * (PANE_BORDER + OPENING_MARGIN));
+    slice_w = MIN(OPENING_SLICE, (room_w - FRAME_WIDTH) / COLUMNS - 2 * (PANE_BORDER + OPENING_MARGIN));
     slice_h = MIN(OPENING_SLICE, room_h - FRAME_HEIGHT - strip_height - 2 * (PANE_BORDER + OPENING_MARGIN));
     volume_fit(viewer.vol, MAX(slice_w, 1), MAX(slice_h, 1), shown);
     slice_w = shown[0];
@@ -738,7 +1093,7 @@ int main(int argc, char **argv)
         if (larger[0] == shown[0] && larger[1] == shown[1] && larger[2] == shown[2])
             break;
     }
-    gtk_window_set_default_size(GTK_WINDOW(viewer.window), 2 * (slice_w + 2 * (margin + PANE_BORDER)),
+    gtk_window_set_default_size(GTK_WINDOW(viewer.window), COLUMNS * (slice_w + 2 * (margin + PANE_BORDER)),
                                 slice_h + 2 * (margin + PANE_BORDER) + strip_height);
 
     gtk_widget_show_all(viewer.window);
@@ -746,6 +1101,9 @@ int main(int argc, char **argv)
 
     for (int view = 0; view < VIEW_COUNT; view++)
         cairo_surface_destroy(viewer.panes[view].slice);
+    if (viewer.picture != NULL)
+        cairo_surface_destroy(viewer.picture);
+    solid_free(viewer.solid);
     volume_free(viewer.vol);
     g_free(viewer.name);
     return EXIT_SUCCESS;
