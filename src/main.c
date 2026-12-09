@@ -83,6 +83,10 @@
 #define FRAME_WIDTH 16
 #define FRAME_HEIGHT 48
 
+/* The status line while it says why a file could not be shown: white on
+ * red, which no theme gives the line otherwise, and as tall as ever. */
+#define FAILURE_CSS "label.failure { background-color: #c01c28; color: white; }"
+
 /* What a key steps. */
 typedef enum { STEP_SLICE, STEP_BRIGHTNESS, STEP_CONTRAST } StepTarget;
 
@@ -116,7 +120,8 @@ typedef struct {
 
 struct Viewer {
     Volume *vol;
-    char *name;
+    char *path; /* the file the volume was opened by */
+    char *name; /* that file's name without its folder, for the title */
     Pane panes[VIEW_COUNT];
     Pane *active; /* the pane the pointer was over last; the keys step its slices */
     int brightness, contrast;
@@ -139,6 +144,11 @@ struct Viewer {
     guint hold_timer;
     GtkWidget *window;
     GtkWidget *status;
+    /* Why the file last picked could not be shown. The status line says so
+     * until the viewer is next used. */
+    char *failure;
+    GtkWidget *chooser; /* the file picker, while it is open */
+    GFile *folder;      /* where a volume was last picked, once that is known */
 };
 
 static const char *const view_names[VIEW_COUNT] = { "Axial", "Coronal" };
@@ -203,10 +213,30 @@ static void refresh(Viewer *viewer)
     gtk_window_set_title(GTK_WINDOW(viewer->window), title->str);
 
     status = g_strdup_printf("Brightness %s%d (←→) • Contrast %s%d ([ ]) • R resets • "
-                             "Click in a slice to move the other one there",
+                             "Click in a slice to move the other one there • Ctrl+O opens another volume",
                              viewer->brightness > 0 ? "+" : "", viewer->brightness,
                              viewer->contrast > 0 ? "+" : "", viewer->contrast);
-    gtk_label_set_text(GTK_LABEL(viewer->status), status);
+    /* A failure takes the line over, in the colours FAILURE_CSS gives it.
+     * One too long for the window keeps its ends, which name the file and
+     * the reason, and is whole in the tooltip. */
+    gtk_label_set_text(GTK_LABEL(viewer->status), viewer->failure != NULL ? viewer->failure : status);
+    gtk_label_set_ellipsize(GTK_LABEL(viewer->status),
+                            viewer->failure != NULL ? PANGO_ELLIPSIZE_MIDDLE : PANGO_ELLIPSIZE_END);
+    gtk_widget_set_tooltip_text(viewer->status, viewer->failure);
+    if (viewer->failure != NULL)
+        gtk_style_context_add_class(gtk_widget_get_style_context(viewer->status), "failure");
+    else
+        gtk_style_context_remove_class(gtk_widget_get_style_context(viewer->status), "failure");
+}
+
+/* Takes the message about a file that could not be shown off the status
+ * line. It has been seen by the time the viewer is used again. */
+static void forget_failure(Viewer *viewer)
+{
+    if (viewer->failure == NULL)
+        return;
+    g_clear_pointer(&viewer->failure, g_free);
+    refresh(viewer);
 }
 
 static void show_slice(Pane *pane, int index)
@@ -221,8 +251,10 @@ static void on_slider_changed(GtkRange *slider, gpointer data)
     Pane *pane = data;
     int index = (int)(gtk_range_get_value(slider) + 0.5) - 1;
 
-    if (index != pane->index)
+    if (index != pane->index) {
+        forget_failure(pane->viewer);
         show_slice(pane, index);
+    }
 }
 
 /* Moves the brightness, the contrast or the slice of the pane the key went
@@ -452,6 +484,7 @@ static gboolean on_button_press(GtkWidget *widget, GdkEventButton *event, gpoint
     Pane *pane = data;
     GdkRectangle area;
 
+    forget_failure(pane->viewer);
     /* The keys follow a click, whether or not the desktop reported the
      * pointer coming over the view first. */
     set_active(pane);
@@ -694,6 +727,7 @@ static gboolean on_solid_button_press(GtkWidget *widget, GdkEventButton *event, 
 {
     Viewer *viewer = data;
 
+    forget_failure(viewer);
     if (event->button != GDK_BUTTON_PRIMARY)
         return FALSE;
     /* A double click sends its second press again as an event of its own,
@@ -743,6 +777,251 @@ static gboolean on_solid_button_release(GtkWidget *widget, GdkEventButton *event
     return TRUE;
 }
 
+/* Ends a drag in a slice or in the 3D view whose button is still down. */
+static void end_drags(Viewer *viewer)
+{
+    for (int view = 0; view < VIEW_COUNT; view++)
+        viewer->panes[view].picking = FALSE;
+    if (viewer->turning) {
+        viewer->turning = FALSE;
+        set_solid_cursor(viewer, "grab");
+    }
+    settle(viewer);
+}
+
+/* Shows `vol`, which was loaded from `path`, in place of the volume the
+ * viewer has, and takes it over. It is shown the way a volume is when the
+ * viewer starts, with nothing kept from the volume before it: both slice
+ * views on their middle slices, no crosshair, neutral brightness and
+ * contrast, and the 3D view turned the way it opens. The window stays the
+ * size it is. */
+static void show_volume(Viewer *viewer, Volume *vol, const char *path)
+{
+    release_held_key(viewer);
+    end_drags(viewer);
+
+    /* The 3D view's workings refer to their volume. */
+    solid_free(viewer->solid);
+    volume_free(viewer->vol);
+    viewer->vol = vol;
+    viewer->solid = solid_new(vol);
+    turn_reset(&viewer->turn);
+    /* The picture is of the volume before, and so is the time it took. */
+    g_clear_pointer(&viewer->picture, cairo_surface_destroy);
+    viewer->picture_ms = 0;
+
+    g_free(viewer->path);
+    g_free(viewer->name);
+    viewer->path = g_strdup(path);
+    viewer->name = g_path_get_basename(path);
+    viewer->brightness = viewer->contrast = 0;
+
+    for (int view = 0; view < VIEW_COUNT; view++) {
+        Pane *pane = &viewer->panes[view];
+        int columns, rows;
+
+        pane->index = volume_view_slices(vol, pane->view) / 2;
+        pane->cross_slice = -1;
+        pane->scroll_pending = 0;
+        volume_view_size(vol, pane->view, &columns, &rows);
+        g_clear_pointer(&pane->slice, cairo_surface_destroy);
+        pane->slice = cairo_image_surface_create(CAIRO_FORMAT_RGB24, columns, rows);
+    }
+    /* A slider says when its range moves its handle. By then both views are
+     * on slices that the volume has. */
+    for (int view = 0; view < VIEW_COUNT; view++) {
+        const Pane *pane = &viewer->panes[view];
+
+        gtk_adjustment_configure(gtk_range_get_adjustment(GTK_RANGE(pane->slider)), pane->index + 1, 1,
+                                 volume_view_slices(vol, pane->view), 1, 1, 0);
+    }
+    refresh(viewer);
+}
+
+/* The viewer keeps the folder a volume was last picked from, in the file
+ * picker or by a drop, in this file from one run to the next. */
+static char *folder_note_path(void)
+{
+    return g_build_filename(g_get_user_state_dir(), "volume-viewer", "last-folder", NULL);
+}
+
+/* Takes `path` for the file a volume was last picked by. Where the note
+ * cannot be written, the folder is still known for as long as this run. */
+static void remember_folder(Viewer *viewer, const char *path)
+{
+    g_autoptr(GFile) file = g_file_new_for_path(path);
+    g_autoptr(GFile) folder = g_file_get_parent(file);
+    g_autofree char *folder_path = folder != NULL ? g_file_get_path(folder) : NULL;
+    g_autofree char *note = folder_note_path();
+    g_autofree char *note_folder = g_path_get_dirname(note);
+
+    if (folder_path == NULL)
+        return;
+    g_set_object(&viewer->folder, folder);
+    if (g_mkdir_with_parents(note_folder, 0700) == 0)
+        g_file_set_contents(note, folder_path, -1, NULL);
+}
+
+/* Gives the folder the file picker opens in: the one a volume was last
+ * picked from, in this run or an earlier one, or with none picked yet the
+ * folder of the volume on screen. */
+static GFile *picker_folder(Viewer *viewer)
+{
+    g_autofree char *note = folder_note_path();
+    g_autofree char *folder_path = NULL;
+    g_autoptr(GFile) file = NULL;
+
+    if (viewer->folder == NULL && g_file_get_contents(note, &folder_path, NULL, NULL) &&
+        g_path_is_absolute(folder_path))
+        viewer->folder = g_file_new_for_path(folder_path);
+    if (viewer->folder != NULL)
+        return g_object_ref(viewer->folder);
+    file = g_file_new_for_path(viewer->path);
+    return g_file_get_parent(file);
+}
+
+/* Says with the pointer over `window`, the viewer's or the file picker's,
+ * whether to wait. Nothing else on screen changes while a volume is read,
+ * and a large one takes seconds. */
+static void set_waiting(Viewer *viewer, GtkWidget *window, gboolean waiting)
+{
+    GdkDisplay *display = gtk_widget_get_display(window);
+    GdkCursor *cursor = waiting ? gdk_cursor_new_from_name(display, "wait") : NULL;
+
+    gdk_window_set_cursor(gtk_widget_get_window(window), cursor);
+    g_clear_object(&cursor);
+    /* The 3D view has a pointer of its own. */
+    if (window == viewer->window)
+        set_solid_cursor(viewer, waiting ? "wait" : "grab");
+    /* The display hears of it now, not after the volume is read. */
+    gdk_display_flush(display);
+}
+
+/* Shows the volume in the file at `path` in place of the one on screen,
+ * with the pointer over `window` saying to wait meanwhile. A file that
+ * cannot be shown leaves the volume on screen as it is, and the status line
+ * says why. */
+static void open_volume(Viewer *viewer, const char *path, GtkWidget *window)
+{
+    g_autoptr(GError) error = NULL;
+    Volume *vol;
+
+    g_clear_pointer(&viewer->failure, g_free);
+    set_waiting(viewer, window, TRUE);
+    vol = volume_load(path, &error);
+    if (vol != NULL) {
+        show_volume(viewer, vol, path);
+    } else {
+        g_autofree char *name = g_path_get_basename(path);
+
+        viewer->failure = g_strdup_printf("Cannot open “%s”: %s", name, error->message);
+        refresh(viewer);
+    }
+    set_waiting(viewer, window, FALSE);
+}
+
+/* The file picker has a file, or was closed without one. Either way it
+ * closes, once the volume in the file is up. The folder of a file that
+ * cannot be shown is remembered as well: it was picked from. */
+static void on_chooser_response(GtkDialog *chooser, int response, gpointer data)
+{
+    Viewer *viewer = data;
+    g_autofree char *path = NULL;
+
+    if (response == GTK_RESPONSE_ACCEPT)
+        path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(chooser));
+    if (path != NULL) {
+        remember_folder(viewer, path);
+        open_volume(viewer, path, GTK_WIDGET(chooser));
+    }
+    gtk_widget_destroy(GTK_WIDGET(chooser));
+}
+
+/* A file dragged over the window has been let go, and is asked for. */
+static gboolean on_drag_drop(GtkWidget *widget, GdkDragContext *context, int x, int y, guint time, gpointer data)
+{
+    GdkAtom target = gtk_drag_dest_find_target(widget, context, NULL);
+
+    if (target == GDK_NONE)
+        return FALSE;
+    gtk_drag_get_data(widget, context, target, time);
+    return TRUE;
+}
+
+/* The file dropped on the window is opened as one chosen in the file picker
+ * is, and the picker is closed if it is open. Of several files dropped
+ * together, as the two of one volume may be, the first is opened. Its folder
+ * is where the picker opens next, as that of a file picked there is. */
+static void on_drag_data_received(GtkWidget *widget, GdkDragContext *context, int x, int y,
+                                  GtkSelectionData *selection, guint info, guint time, gpointer data)
+{
+    Viewer *viewer = data;
+    g_auto(GStrv) uris = gtk_selection_data_get_uris(selection);
+    g_autoptr(GFile) file = uris != NULL && uris[0] != NULL ? g_file_new_for_uri(uris[0]) : NULL;
+    g_autofree char *path = file != NULL ? g_file_get_path(file) : NULL;
+
+    /* The drag is over for the program the file came from, which is not
+     * kept waiting while the volume is read. */
+    gtk_drag_finish(context, file != NULL, FALSE, time);
+    if (file == NULL)
+        return;
+    if (viewer->chooser != NULL)
+        gtk_widget_destroy(viewer->chooser);
+    if (path != NULL && !g_file_test(path, G_FILE_TEST_IS_DIR)) {
+        remember_folder(viewer, path);
+        open_volume(viewer, path, viewer->window);
+    } else {
+        g_autofree char *name = path != NULL ? g_path_get_basename(path) : g_strdup(uris[0]);
+
+        g_free(viewer->failure);
+        viewer->failure = g_strdup_printf("Cannot open “%s”: it is %s", name,
+                                          path != NULL ? "a folder" : "not a file on this computer");
+        refresh(viewer);
+    }
+}
+
+/* Opens the file picker for another volume. */
+static void choose_volume(Viewer *viewer)
+{
+    GtkFileChooser *chooser;
+    GtkFileFilter *filter;
+    g_autoptr(GFile) folder = NULL;
+
+    if (viewer->chooser != NULL) {
+        gtk_window_present(GTK_WINDOW(viewer->chooser));
+        return;
+    }
+    /* The picker gets the release of whatever key or button is down now. */
+    release_held_key(viewer);
+    end_drags(viewer);
+
+    viewer->chooser = gtk_file_chooser_dialog_new("Open a volume", GTK_WINDOW(viewer->window),
+                                                  GTK_FILE_CHOOSER_ACTION_OPEN, "_Cancel", GTK_RESPONSE_CANCEL,
+                                                  "_Open", GTK_RESPONSE_ACCEPT, NULL);
+    chooser = GTK_FILE_CHOOSER(viewer->chooser);
+    gtk_window_set_modal(GTK_WINDOW(viewer->chooser), TRUE);
+    gtk_window_set_destroy_with_parent(GTK_WINDOW(viewer->chooser), TRUE);
+    gtk_dialog_set_default_response(GTK_DIALOG(viewer->chooser), GTK_RESPONSE_ACCEPT);
+    folder = picker_folder(viewer);
+    if (folder != NULL)
+        gtk_file_chooser_set_current_folder_file(chooser, folder, NULL);
+
+    filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(filter, "Volumes (*.raw, *.json)");
+    gtk_file_filter_add_pattern(filter, "*.raw");
+    gtk_file_filter_add_pattern(filter, "*.json");
+    gtk_file_chooser_add_filter(chooser, filter);
+    /* A volume's own file can have any name, with its .json beside it. */
+    filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(filter, "All files");
+    gtk_file_filter_add_pattern(filter, "*");
+    gtk_file_chooser_add_filter(chooser, filter);
+
+    g_signal_connect(viewer->chooser, "response", G_CALLBACK(on_chooser_response), viewer);
+    g_signal_connect(viewer->chooser, "destroy", G_CALLBACK(gtk_widget_destroyed), &viewer->chooser);
+    gtk_widget_show(viewer->chooser);
+}
+
 /* The pointer has come over a view's image, slider or caption. */
 static gboolean on_enter(GtkWidget *widget, GdkEventCrossing *event, gpointer data)
 {
@@ -772,9 +1051,16 @@ static gboolean on_draw_border(GtkWidget *widget, cairo_t *cr, gpointer data)
     return FALSE;
 }
 
-static gboolean on_key(GtkWidget *widget, GdkEventKey *event, gpointer data)
+/* Does what the key pressed is for. Returns FALSE for a key that is for
+ * nothing. */
+static gboolean act_on_key(Viewer *viewer, GdkEventKey *event)
 {
-    Viewer *viewer = data;
+    /* With Caps Lock on, the key is O. */
+    if ((event->state & gtk_accelerator_get_default_mod_mask()) == GDK_CONTROL_MASK &&
+        (event->keyval == GDK_KEY_o || event->keyval == GDK_KEY_O)) {
+        choose_volume(viewer);
+        return TRUE;
+    }
 
     switch (event->keyval) {
     case GDK_KEY_Right:
@@ -818,12 +1104,29 @@ static gboolean on_key(GtkWidget *widget, GdkEventKey *event, gpointer data)
         show_slice(viewer->active, volume_view_slices(viewer->vol, viewer->active->view) - 1);
         return TRUE;
     case GDK_KEY_q:
-    case GDK_KEY_Escape:
         gtk_widget_destroy(viewer->window);
+        return TRUE;
+    case GDK_KEY_Escape:
+        /* Escape is also the key to be rid of a message, and where there
+         * is one about a file that could not be shown, it does only that. */
+        if (viewer->failure == NULL)
+            gtk_widget_destroy(viewer->window);
         return TRUE;
     default:
         return FALSE;
     }
+}
+
+static gboolean on_key(GtkWidget *widget, GdkEventKey *event, gpointer data)
+{
+    Viewer *viewer = data;
+
+    if (!act_on_key(viewer, event))
+        return FALSE;
+    /* Not the keys the file picker was left with: a held Return goes on
+     * arriving here once the picker has closed. */
+    forget_failure(viewer);
+    return TRUE;
 }
 
 static gboolean on_key_release(GtkWidget *widget, GdkEventKey *event, gpointer data)
@@ -852,6 +1155,8 @@ static void on_destroy(GtkWidget *widget, gpointer data)
         g_source_remove(viewer->settle_timer);
         viewer->settle_timer = 0;
     }
+    /* The status line is gone, and nothing is to change it from here on. */
+    g_clear_pointer(&viewer->failure, g_free);
     gtk_main_quit();
 }
 
@@ -870,8 +1175,10 @@ static gboolean on_scroll(GtkWidget *widget, GdkEventScroll *event, gpointer dat
     else if (event->direction == GDK_SCROLL_SMOOTH)
         step = -scroll_notches(&pane->scroll_pending, event->delta_y);
 
-    if (step != 0)
+    if (step != 0) {
+        forget_failure(pane->viewer);
         show_slice(pane, pane->index + step);
+    }
     return TRUE;
 }
 
@@ -893,21 +1200,16 @@ static char *default_volume_path(void)
 
 /* Makes one slice view's column of the window: its image area, with its
  * slider and its caption under it and the border around them. `strips` keeps
- * what is under the image areas of all the columns the same height. */
+ * what is under the image areas of all the columns the same height. The
+ * column has no slice to show until show_volume() gives it one. */
 static GtkWidget *build_pane(Viewer *viewer, View view, GtkCssProvider *slider_css, GtkSizeGroup *strips)
 {
     Pane *pane = &viewer->panes[view];
     GtkWidget *column = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     GtkWidget *strip = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    int slices = volume_view_slices(viewer->vol, view);
-    int columns, rows;
 
     pane->viewer = viewer;
     pane->view = view;
-    pane->index = slices / 2;
-    pane->cross_slice = -1;
-    volume_view_size(viewer->vol, view, &columns, &rows);
-    pane->slice = cairo_image_surface_create(CAIRO_FORMAT_RGB24, columns, rows);
 
     /* The event box hears of the pointer coming over any part of the column,
      * and is what shows around it. The border is drawn after the box's own
@@ -933,7 +1235,7 @@ static GtkWidget *build_pane(Viewer *viewer, View view, GtkCssProvider *slider_c
     gtk_size_group_add_widget(strips, strip);
     gtk_box_pack_start(GTK_BOX(column), strip, FALSE, FALSE, 0);
 
-    pane->slider = gtk_scale_new(GTK_ORIENTATION_HORIZONTAL, gtk_adjustment_new(1, 1, slices, 1, 1, 0));
+    pane->slider = gtk_scale_new(GTK_ORIENTATION_HORIZONTAL, gtk_adjustment_new(1, 1, 1, 1, 1, 0));
     gtk_scale_set_draw_value(GTK_SCALE(pane->slider), FALSE);
     gtk_range_set_round_digits(GTK_RANGE(pane->slider), 0);
     /* The slider is for the pointer. Were it to take the keyboard focus, it
@@ -962,8 +1264,6 @@ static GtkWidget *build_solid(Viewer *viewer, GtkSizeGroup *strips)
     GtkWidget *column = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     GtkWidget *caption = gtk_label_new("3D (drag to turn, T to reset)");
 
-    viewer->solid = solid_new(viewer->vol);
-    turn_reset(&viewer->turn);
     g_object_set(column, "margin", PANE_BORDER, NULL);
 
     viewer->solid_canvas = gtk_drawing_area_new();
@@ -1008,6 +1308,7 @@ int main(int argc, char **argv)
     Viewer viewer = { 0 };
     g_autofree char *path = NULL;
     g_autoptr(GError) error = NULL;
+    Volume *vol;
     GtkWidget *box, *columns;
     GtkCssProvider *css;
     GtkSizeGroup *strips;
@@ -1028,18 +1329,23 @@ int main(int argc, char **argv)
     g_object_set(gtk_settings_get_default(), "gtk-primary-button-warps-slider", TRUE, NULL);
 
     path = argc == 2 ? g_strdup(argv[1]) : default_volume_path();
-    viewer.vol = volume_load(path, &error);
-    if (viewer.vol == NULL) {
+    vol = volume_load(path, &error);
+    if (vol == NULL) {
         g_printerr("volume-viewer: %s\n", error->message);
         return EXIT_FAILURE;
     }
-    viewer.name = g_path_get_basename(path);
 
     viewer.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     g_signal_connect(viewer.window, "destroy", G_CALLBACK(on_destroy), &viewer);
     g_signal_connect(viewer.window, "key-press-event", G_CALLBACK(on_key), &viewer);
     g_signal_connect(viewer.window, "key-release-event", G_CALLBACK(on_key_release), &viewer);
     g_signal_connect(viewer.window, "focus-out-event", G_CALLBACK(on_focus_out), &viewer);
+    /* A file dragged from another program can be dropped anywhere on the
+     * window. It is only read, so a drag that would move it is not taken. */
+    gtk_drag_dest_set(viewer.window, GTK_DEST_DEFAULT_MOTION | GTK_DEST_DEFAULT_HIGHLIGHT, NULL, 0, GDK_ACTION_COPY);
+    gtk_drag_dest_add_uri_targets(viewer.window);
+    g_signal_connect(viewer.window, "drag-drop", G_CALLBACK(on_drag_drop), &viewer);
+    g_signal_connect(viewer.window, "drag-data-received", G_CALLBACK(on_drag_data_received), &viewer);
 
     box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(GTK_CONTAINER(viewer.window), box);
@@ -1064,9 +1370,14 @@ int main(int argc, char **argv)
     /* Otherwise the full status text sets the window's minimum width. */
     gtk_label_set_ellipsize(GTK_LABEL(viewer.status), PANGO_ELLIPSIZE_END);
     g_object_set(viewer.status, "margin", 6, NULL);
+    css = gtk_css_provider_new();
+    gtk_css_provider_load_from_data(css, FAILURE_CSS, -1, NULL);
+    gtk_style_context_add_provider(gtk_widget_get_style_context(viewer.status), GTK_STYLE_PROVIDER(css),
+                                   GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(css);
     gtk_box_pack_start(GTK_BOX(box), viewer.status, FALSE, FALSE, 0);
 
-    refresh(&viewer);
+    show_volume(&viewer, vol, path);
     gtk_widget_show_all(box);
 
     /* Under the image areas the sliders, the captions and the status line
@@ -1105,6 +1416,9 @@ int main(int argc, char **argv)
         cairo_surface_destroy(viewer.picture);
     solid_free(viewer.solid);
     volume_free(viewer.vol);
+    g_free(viewer.path);
     g_free(viewer.name);
+    g_free(viewer.failure);
+    g_clear_object(&viewer.folder);
     return EXIT_SUCCESS;
 }

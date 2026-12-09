@@ -37,14 +37,19 @@ build/screenshot: tests/screenshot.c
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(GTK_CFLAGS) -o $@ tests/screenshot.c $(GTK_LIBS)
 
+build/drag_source: tests/drag_source.c
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(GTK_CFLAGS) -o $@ tests/drag_source.c $(GTK_LIBS)
+
 run: $(VIEWER)
 	$(VIEWER)
 
-test: $(VIEWER) build/test_volume build/test_scroll build/test_solid build/scroll_inject.so build/screenshot
+test: $(VIEWER) build/test_volume build/test_scroll build/test_solid build/scroll_inject.so build/screenshot \
+		build/drag_source
 	build/test_volume
 	build/test_scroll
 	build/test_solid
-	tests/window_test.sh $(VIEWER) build/scroll_inject.so build/screenshot
+	tests/window_test.sh $(VIEWER) build/scroll_inject.so build/screenshot build/drag_source
 
 clean:
 	rm -rf build

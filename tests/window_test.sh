@@ -6,11 +6,14 @@
 # resizing, slice stepping, trackpad
 # scrolling, the slice sliders, clicks and drags in either slice that move the
 # other view and its crosshair, and held slice, brightness and contrast keys.
+# Last it opens other volumes with Ctrl+O and the file picker, and by
+# dropping their files on the window.
 set -euo pipefail
 
 viewer=$(realpath "${1:-build/volume-viewer}")
 scroll_inject=$(realpath "${2:-build/scroll_inject.so}")
 screenshot=$(realpath "${3:-build/screenshot}")
+drag_source=$(realpath "${4:-build/drag_source}")
 cd "$(dirname "$0")/.."
 
 for tool in Xvfb xdotool xset python3; do
@@ -35,8 +38,18 @@ unset WAYLAND_DISPLAY
 mkdir -p "$work/config/gtk-3.0"
 printf '[Settings]\ngtk-primary-button-warps-slider = false\n' >"$work/config/gtk-3.0/settings.ini"
 
+# The file picker adds the files it opens to the desktop's list of recent
+# files and keeps its settings with the desktop's, and the viewer notes the
+# folder a volume was last picked from in the user's state folder. The viewer
+# has a list, settings and a state folder of its own here, and the user's
+# stay as they are.
+mkdir -p "$work/data" "$work/state"
+
 # Starts the viewer on a screen of the given size and waits for its window.
+# It opens the volume given, or the phantom that it opens with none.
 start_viewer() {
+    local name=phantom.raw
+    [ $# -lt 2 ] || name=$(basename "$2")
     rm -f "$work/display"
     Xvfb -displayfd 3 -screen 0 "$1x24" -nolisten tcp 3>"$work/display" 2>/dev/null &
     xvfb_pid=$!
@@ -46,10 +59,11 @@ start_viewer() {
     done
     export DISPLAY=":$(cat "$work/display")"
 
-    XDG_CONFIG_HOME=$work/config GTK_MODULES=$scroll_inject SCROLL_INJECT_FILE=$work/scroll "$viewer" &
+    XDG_CONFIG_HOME=$work/config XDG_DATA_HOME=$work/data XDG_STATE_HOME=$work/state GSETTINGS_BACKEND=memory \
+        GTK_MODULES=$scroll_inject SCROLL_INJECT_FILE=$work/scroll "$viewer" "${@:2}" &
     viewer_pid=$!
 
-    window=$(timeout 15 xdotool search --sync --onlyvisible --name 'phantom.raw' | head -n 1)
+    window=$(timeout 15 xdotool search --sync --onlyvisible --name "$name" | head -n 1)
     [ -n "$window" ] || { echo "FAIL: no viewer window appeared"; exit 1; }
 }
 
@@ -60,17 +74,21 @@ stop_viewer() {
     xvfb_pid=
 }
 
-# The window title must name the given axial and coronal slices, in the
-# order the views are in from left to right.
-expect_slices() {
-    local title want="phantom.raw - coronal $2 of 40, axial $1 of 40"
+expect_title() {
+    local title
     for _ in $(seq 30); do
         title=$(xdotool getwindowname "$window")
-        [ "$title" = "$want" ] && return 0
+        [ "$title" = "$1" ] && return 0
         sleep 0.1
     done
-    echo "FAIL: window title is '$title', expected '$want'"
+    echo "FAIL: window title is '$title', expected '$1'"
     exit 1
+}
+
+# The window title must name the given axial and coronal slices of the
+# phantom, in the order the views are in from left to right.
+expect_slices() {
+    expect_title "phantom.raw - coronal $2 of 40, axial $1 of 40"
 }
 
 # Prints the number of the slice the window title names for the axial view,
@@ -1483,5 +1501,400 @@ if kill -0 "$viewer_pid" 2>/dev/null; then
     exit 1
 fi
 viewer_pid=
+kill "$xvfb_pid"
+wait "$xvfb_pid" 2>/dev/null || true
+xvfb_pid=
+
+# Ctrl+O opens a file picker, and the volume chosen in it takes the place of
+# the one on screen. Until a volume has been picked, the picker opens in the
+# folder of the volume on screen, so the viewer starts on a copy of the
+# phantom in a folder of the test's own.
+# Beside the phantom the folder has two more volumes, and the picker lists
+# the five files by name: first 16bit.json, a volume of a type the viewer
+# cannot show, then other.json and other.raw, a volume of 30 x 20 x 24 voxels
+# with a white block and a grey one, and then the phantom's two.
+mkdir "$work/volumes"
+cp fixtures/phantom.raw fixtures/phantom.json "$work/volumes"
+python3 - "$work/volumes" <<'EOF'
+import json
+import sys
+
+folder = sys.argv[1]
+nx, ny, nz = 30, 20, 24
+voxels = bytearray(nx * ny * nz)
+for z in range(nz):
+    for y in range(ny):
+        for x in range(nx):
+            if 2 <= x <= 9 and 3 <= y <= 11 and 4 <= z <= 15:
+                voxels[x + nx * (y + ny * z)] = 255
+            elif 18 <= x <= 27 and 9 <= y <= 17 and 10 <= z <= 21:
+                voxels[x + nx * (y + ny * z)] = 120
+with open(f"{folder}/other.raw", "wb") as raw:
+    raw.write(voxels)
+with open(f"{folder}/other.json", "w") as meta:
+    json.dump({"file": "other.raw", "dimensions": [nx, ny, nz], "type": "uint8"}, meta)
+with open(f"{folder}/16bit.json", "w") as meta:
+    json.dump({"file": "16bit.raw", "dimensions": [4, 4, 4], "type": "uint16"}, meta)
+EOF
+
+# The viewer must have the given number of windows on screen: its own, and
+# the file picker while that is open.
+expect_windows() {
+    local count
+    for _ in $(seq 50); do
+        count=$(xdotool search --onlyvisible --pid "$viewer_pid" 2>/dev/null | wc -l) || true
+        [ "$count" -eq "$1" ] && return 0
+        sleep 0.1
+    done
+    echo "FAIL: the viewer has $count windows on screen $2, expected $1"
+    exit 1
+}
+
+# Presses Ctrl+O and waits for the file picker and for its list of files,
+# which it reads once it is open: its picture has then stopped changing. The
+# list has the keyboard, and Home goes to its first file and End to its last.
+open_picker() {
+    local picker before='' now
+    xdotool key ctrl+o
+    picker=$(timeout 15 xdotool search --sync --onlyvisible --name '^Open a volume$' | head -n 1) || true
+    [ -n "$picker" ] || { echo "FAIL: Ctrl+O opened no file picker"; exit 1; }
+    sleep 0.5
+    for _ in $(seq 30); do
+        "$screenshot" "$picker" "$work/picker.png"
+        now=$(md5sum <"$work/picker.png")
+        [ "$now" = "$before" ] && return 0
+        before=$now
+        sleep 0.3
+    done
+    echo "FAIL: the file picker did not come to rest"
+    exit 1
+}
+
+# Saves a picture of all that the window shows, under the given name.
+take_picture() {
+    sleep 0.5
+    "$screenshot" "$window" "$work/$1.png"
+}
+
+# The two pictures of the window with the given names must be the same,
+# pixel for pixel, or with a number given their rows above that one.
+expect_same_picture() {
+    python3 - "$work/$1.png" "$work/$2.png" "${4:-}" <<'EOF' || { echo "FAIL: $3"; exit 1; }
+import sys
+import gi
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GdkPixbuf
+
+one, other = (GdkPixbuf.Pixbuf.new_from_file(name) for name in sys.argv[1:3])
+width, height = one.get_width(), one.get_height()
+if (width, height) != (other.get_width(), other.get_height()):
+    sys.exit(f"the window is {width}x{height} in one picture and {other.get_width()}x{other.get_height()} in the other")
+if sys.argv[3]:
+    height = int(sys.argv[3])
+channels, stride, there = one.get_n_channels(), one.get_rowstride(), other.get_rowstride()
+data, theirs = one.get_pixels(), other.get_pixels()
+differ = [(x, y) for y in range(height)
+          if data[y * stride : y * stride + width * channels] != theirs[y * there : y * there + width * channels]
+          for x in range(width)
+          if data[y * stride + x * channels : y * stride + (x + 1) * channels]
+          != theirs[y * there + x * channels : y * there + (x + 1) * channels]]
+if differ:
+    xs, ys = zip(*differ)
+    sys.exit(f"{len(differ)} pixels differ, between {min(xs)},{min(ys)} and {max(xs)},{max(ys)}")
+EOF
+}
+
+# Looks in the picture of the window with the given name for the status line
+# saying that a volume could not be shown, which it does in white on red.
+# Prints how many rows of the picture are that red for half their width or
+# more, the first of those rows, and how many pixels of the writing they
+# have: those between the ends of the red that are not red.
+failure_seen() {
+    python3 - "$work/$1.png" <<'EOF'
+import sys
+import gi
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GdkPixbuf
+
+pixbuf = GdkPixbuf.Pixbuf.new_from_file(sys.argv[1])
+data, channels, stride = pixbuf.get_pixels(), pixbuf.get_n_channels(), pixbuf.get_rowstride()
+width, height = pixbuf.get_width(), pixbuf.get_height()
+red = (192, 28, 40)
+rows, writing = [], 0
+for y in range(height):
+    pixels = [tuple(data[y * stride + x * channels : y * stride + x * channels + 3]) for x in range(width)]
+    if 2 * pixels.count(red) >= width:
+        rows.append(y)
+        writing += width - pixels.index(red) - pixels[::-1].index(red) - pixels.count(red)
+print(len(rows), rows[0] if rows else height, writing)
+EOF
+}
+
+# Looks at both slice views in a screenshot of the window at its opening
+# size, for the middle slices of the volume of 30 x 20 x 24 voxels in the
+# given .raw file at neutral brightness and contrast. The slices are at the
+# most whole pixels a voxel at which both fit their image areas, and in the
+# middle of them. Prints how many pixels of the two slices do not have their
+# voxel's grey, which a pixel under a crosshair does not, then how many
+# pixels along the top and bottom of the slices are not the outline's, then
+# how many pixels are missing from the marks of the other view's slice.
+other_seen() {
+    local axial_x coronal_x
+    pane_of axial "$open_w"
+    axial_x=$pane_x
+    pane_of coronal "$open_w"
+    coronal_x=$pane_x
+    sleep 0.5
+    "$screenshot" "$window" "$work/shot.png"
+    python3 - "$work/shot.png" "$1" "$axial_x" "$coronal_x" "$pane_w" $((open_h - strip)) "$border" <<'EOF'
+import sys
+import gi
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import GdkPixbuf
+
+pixbuf = GdkPixbuf.Pixbuf.new_from_file(sys.argv[1])
+data, channels, stride = pixbuf.get_pixels(), pixbuf.get_n_channels(), pixbuf.get_rowstride()
+with open(sys.argv[2], "rb") as raw:
+    voxels = raw.read()
+axial_x, coronal_x, width, area_height, pane_y = (int(arg) for arg in sys.argv[3:8])
+nx, ny, nz = 30, 20, 24
+zoom = min(width // nx, area_height // max(ny, nz))
+outline = (80, 80, 80)
+mark = (255, 191, 0)
+
+def pixel(x, y):
+    return tuple(data[y * stride + x * channels : y * stride + x * channels + 3])
+
+wrong = unlined = unmarked = 0
+# The axial slice has y down, and the coronal slice z up. Each is marked at
+# the row where the other's middle slice cuts through it.
+for pane_x, rows, mark_row, voxel in (
+        (axial_x, ny, ny // 2, lambda x, row: voxels[x + nx * (row + ny * (nz // 2))]),
+        (coronal_x, nz, nz - 1 - nz // 2, lambda x, row: voxels[x + nx * (ny // 2 + ny * (nz - 1 - row))])):
+    left = pane_x + (width - nx * zoom) // 2
+    top = pane_y + (area_height - rows * zoom) // 2
+    for y in range(rows * zoom):
+        for x in range(nx * zoom):
+            wrong += pixel(left + x, top + y) != (voxel(x // zoom, y // zoom),) * 3
+    for x in range(nx * zoom):
+        unlined += (pixel(left + x, top - 1) != outline) + (pixel(left + x, top + rows * zoom) != outline)
+    for y in range(mark_row * zoom, (mark_row + 1) * zoom):
+        for x in list(range(-6, 0)) + list(range(nx * zoom, nx * zoom + 6)):
+            unmarked += pixel(left + x, top + y) != mark
+print(wrong, unlined, unmarked)
+EOF
+}
+
+start_viewer 2100x1000 "$work/volumes/phantom.raw"
+expect_opened 16
+# The pointer is over the axial view, where the file picker comes up over it
+# with the empty part of its list. With no window manager, the picker's list
+# has the keyboard only while the pointer is over the picker.
+point_at axial 300 600
+take_picture phantom
+
+# The volume on screen is left darker, with more contrast, on other slices
+# and turned. Its coronal view has a crosshair, on the slice that the volume
+# opened next has in the middle.
+xdotool key Left Left Left bracketright bracketright
+click_voxel axial 28 10
+xdotool key Up Up Up
+solid_drag 1 0 0 -200 100
+xdotool mouseup 1
+point_at axial 300 600
+expect_slices 24 11
+take_picture changed
+
+# O without Ctrl opens nothing.
+xdotool key o
+sleep 0.5
+expect_windows 1 "after O without Ctrl"
+
+# The picker closed without a file leaves everything as it is.
+open_picker
+expect_windows 2 "after Ctrl+O"
+xdotool key Escape
+expect_windows 1 "after Escape in the file picker"
+take_picture cancelled
+expect_same_picture changed cancelled "closing the file picker without a file changed what the window shows"
+
+# A volume the viewer cannot show closes the picker as well, and no other
+# window comes up. The volume on screen stays as it is, and the status line
+# at the bottom of the window says why in white on red, in the room it has.
+open_picker
+xdotool key Home Return
+expect_windows 1 "after choosing a volume it cannot show"
+expect_slices 24 11
+take_picture failed
+read -r failure_rows failure_top failure_writing < <(failure_seen failed)
+echo "volume that cannot be shown: $failure_rows rows of the status line red from row $failure_top of $open_h, with $failure_writing pixels of writing"
+[ "$failure_rows" -ge 10 ] && [ "$failure_writing" -ge 1000 ] && [ "$failure_top" -ge $((open_h - 40)) ] ||
+    { echo "FAIL: the status line does not say in white on red that the volume could not be shown"; exit 1; }
+expect_same_picture changed failed "a volume that could not be shown changed the window above the status line" "$failure_top"
+
+# Escape takes the message away and does no more: the viewer stays, and the
+# status line is as it was.
+xdotool key Escape
+sleep 0.5
+kill -0 "$viewer_pid" 2>/dev/null ||
+    { echo "FAIL: Escape quit the viewer while the status line said that a volume could not be shown"; exit 1; }
+take_picture dismissed
+expect_same_picture changed dismissed "the window is not as it was once Escape took away the message about a volume that could not be shown"
+
+# The picker opens again in the folder of the volume that could not be shown.
+# With the message back in the status line, any other use of the viewer
+# takes it away as well, here opening the picker once more.
+open_picker
+xdotool key Home Return
+expect_windows 1 "after choosing a volume it cannot show again"
+take_picture failed
+[ "$(failure_seen failed | cut -d ' ' -f 1)" -ge 10 ] ||
+    { echo "FAIL: the status line does not say that the volume could not be shown the second time"; exit 1; }
+open_picker
+xdotool key Escape
+expect_windows 1 "after Escape in the file picker, with a volume it cannot show before"
+take_picture reconsidered
+expect_same_picture changed reconsidered "the window is not as it was once the picker was opened after a volume that could not be shown"
+
+# The volume chosen now is shown as it is when the viewer starts on it: on
+# its middle slices, with neutral brightness and contrast, with no crosshair
+# and turned the way the 3D view opens. The window keeps its size.
+open_picker
+xdotool key Home Down Down Return
+expect_windows 1 "after choosing a volume"
+expect_title "other.raw - coronal 11 of 20, axial 13 of 24"
+[ "$(window_width)" -eq "$open_w" ] ||
+    { echo "FAIL: the window changed its width with the volume, from $open_w to $(window_width)"; exit 1; }
+read -r wrong unlined unmarked < <(other_seen "$work/volumes/other.raw")
+echo "volume opened with Ctrl+O: $wrong pixels of its slices wrong, $unlined missing from their outlines, $unmarked from their marks"
+[ "$wrong" -eq 0 ] ||
+    { echo "FAIL: $wrong pixels of the slices do not show the middle slices of the volume opened"; exit 1; }
+[ "$unlined" -eq 0 ] && [ "$unmarked" -eq 0 ] ||
+    { echo "FAIL: the slices of the volume opened lack $unlined pixels of their outlines and $unmarked of their marks"; exit 1; }
+take_picture opened
+
+# The 3D view has the volume's two blocks, the white one on the left as it
+# is in the slices.
+read -r white white_x white_y grey grey_x grey_y _ stray coloured _ < <(solid_seen $((open_h - strip)))
+echo "3D view of the volume opened: white block $white pixels around $white_x,$white_y, grey block $grey pixels around $grey_x,$grey_y"
+[ "$white" -ge 10000 ] && [ "$grey" -ge 10000 ] && [ $((grey_x - white_x)) -ge 100 ] &&
+    [ "$stray" -eq 0 ] && [ "$coloured" -eq 0 ] ||
+    { echo "FAIL: the 3D view should show the white block left of the grey one, it has $white and $grey pixels of them around $white_x,$white_y and $grey_x,$grey_y"; exit 1; }
+
+# The sliders, the keys and the wheel go through the slices the volume has.
+expect_handle "with the volume opened on its middle slice" 52
+xdotool key End
+expect_title "other.raw - coronal 11 of 20, axial 24 of 24"
+expect_handle "on the last slice of the volume opened" 100
+xdotool key Up
+scroll_smooth coronal 3
+expect_title "other.raw - coronal 8 of 20, axial 24 of 24"
+
+# The picker opens again in the folder that volume was picked from. The
+# phantom opened again from the last file in the list is as it was when the
+# viewer started.
+open_picker
+xdotool key End Return
+expect_windows 1 "after choosing the phantom"
+expect_slices 21 21
+take_picture reopened
+expect_same_picture phantom reopened "the phantom opened with Ctrl+O is not shown as it was when the viewer started"
+
+# Drags the files given from a window of their own under the viewer's, as
+# from a file manager, and drops them at the given place on the screen, which
+# the viewer's window has the top left corner of.
+drop_files() {
+    local x=$1 y=$2 source step
+    shift 2
+    XDG_CONFIG_HOME=$work/config GSETTINGS_BACKEND=memory "$drag_source" 20 780 "$@" &
+    source=$!
+    timeout 15 xdotool search --sync --onlyvisible --name '^drag source$' >/dev/null ||
+        { echo "FAIL: the window to drag files from did not appear"; exit 1; }
+    xdotool mousemove 60 820
+    sleep 0.2
+    xdotool mousedown 1
+    for step in $(seq 10); do
+        xdotool mousemove $((60 + (x - 60) * step / 10)) $((820 + (y - 820) * step / 10))
+        sleep 0.05
+    done
+    sleep 0.3
+    xdotool mouseup 1
+    sleep 0.5
+    kill "$source"
+    wait "$source" 2>/dev/null || true
+}
+
+# No file picker may be on screen.
+expect_no_picker() {
+    local pickers
+    sleep 0.5
+    pickers=$(xdotool search --onlyvisible --name '^Open a volume$' | wc -l) || true
+    [ "$pickers" -eq 0 ] || { echo "FAIL: the file picker is on screen $1"; exit 1; }
+}
+
+# A file dropped on the window is opened as one chosen in the picker is, and
+# no picker comes up. The phantom is left darker and on other slices, and the
+# volume dropped on it, a copy in a folder that has nothing else, is shown
+# just as it was when the picker opened it.
+mkdir "$work/elsewhere"
+cp "$work/volumes/other.raw" "$work/volumes/other.json" "$work/elsewhere"
+xdotool key Left Left Up Up
+drop_files 300 300 "$work/elsewhere/other.raw"
+expect_title "other.raw - coronal 11 of 20, axial 13 of 24"
+expect_no_picker "after a file was dropped on the window"
+point_at axial 300 600
+take_picture dropped
+expect_same_picture opened dropped "a volume dropped on the window is not shown as it is when the picker opens it"
+
+# The picker opens next in the folder of the file dropped, whose first file
+# is the volume's other one.
+open_picker
+xdotool key Home Return
+expect_title "other.json - coronal 11 of 20, axial 13 of 24"
+take_picture before
+
+# A file dropped that cannot be shown leaves the volume on screen as it is,
+# and the status line says why.
+drop_files 1600 300 "$work/volumes/16bit.json"
+point_at axial 300 600
+take_picture failed
+read -r failure_rows failure_top _ < <(failure_seen failed)
+[ "$failure_rows" -ge 10 ] ||
+    { echo "FAIL: the status line does not say that the volume dropped could not be shown"; exit 1; }
+expect_same_picture before failed "a volume dropped that could not be shown changed the window above the status line" "$failure_top"
+expect_no_picker "after a file that cannot be shown was dropped on the window"
+
+# Of the two files of a volume dropped together the first is opened, and the
+# message goes with it.
+drop_files 200 300 "$work/volumes/phantom.json" "$work/volumes/phantom.raw"
+expect_title "phantom.json - coronal 21 of 40, axial 21 of 40"
+take_picture both
+[ "$(failure_seen both | cut -d ' ' -f 1)" -eq 0 ] ||
+    { echo "FAIL: the status line still says that a volume could not be shown, after one dropped that could"; exit 1; }
+
+# A drop on the window beside the picker, while that is open, closes it.
+open_picker
+drop_files 200 300 "$work/volumes/other.raw"
+expect_title "other.raw - coronal 11 of 20, axial 13 of 24"
+expect_no_picker "after a file was dropped on the window beside it"
+stop_viewer
+
+# The volume opened with Ctrl+O was shown just as the viewer shows it when
+# it starts on it, in a window of that size. Here it starts on the copy of
+# the volume in the folder that has nothing else.
+start_viewer 2100x1000 "$work/elsewhere/other.raw"
+resize "$open_w" "$open_h"
+point_at axial 300 600
+take_picture started
+expect_same_picture opened started "a volume opened with Ctrl+O is not shown as it is when the viewer starts on it"
+
+# The picker opens in the folder a volume was last picked from, here by the
+# drop, which the viewer has kept from the run before, and not in the folder
+# of the volume on screen: the last file there is the phantom's.
+open_picker
+xdotool key End Return
+expect_windows 1 "after choosing the last file in the folder a volume was last picked from"
+expect_slices 21 21
+stop_viewer
 
 echo "PASS: window test"
